@@ -389,6 +389,17 @@ describe('Core API Service (Elysia + Eden Treaty)', () => {
       password: 'StrongPassword123!',
     });
 
+    // Core and media authorize admins by the top-level role claim. Hasura gets only its `user`
+    // role, never its built-in `admin` superuser role, which would skip permissions and the
+    // allow-list.
+    const adminClaims = decodeJwtPayload(adminLogin.data!.access_token);
+    expect(adminClaims['role']).toBe('admin');
+    expect(adminClaims['https://hasura.io/jwt/claims']).toEqual({
+      'x-hasura-default-role': 'user',
+      'x-hasura-allowed-roles': ['user'],
+      'x-hasura-user-id': u1.user.id,
+    });
+
     // Even an admin's API key cannot access JWT-only admin endpoints
     const adminKeyCreate = await api.v1.core.auth['api-keys'].post(
       { name: 'admin-scoped', scopes: ['read'] },
