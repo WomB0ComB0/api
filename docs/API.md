@@ -158,7 +158,12 @@ visibility: public | private
 
 **Base URL:** `https://api.mikeodnis.dev/v1/links/graphql`
 
-The Caddy gateway enforces a **fail-closed allowlist** for Hasura: only `/v1/links/graphql`, `/v1/links/v1/graphql`, and `/v1/links/healthz` are forwarded, `X-Hasura-Admin-Secret` / `X-Hasura-Access-Key` headers are stripped at the edge, GraphQL bodies are capped at **256 KB**, and `/v1/metadata`, `/v1/query`, `/v2/query`, `/console`, and `/v1/version` are blocked (`403`/`404`).
+The Caddy gateway enforces a **fail-closed allowlist** for Hasura: only `/v1/links/graphql`, `/v1/links/v1/graphql`, and `/v1/links/healthz` are forwarded, `X-Hasura-Admin-Secret` / `X-Hasura-Access-Key` headers are stripped at the edge, GraphQL bodies are capped at **256 KB**, WebSocket and other protocol upgrades are refused (`403`), and `/v1/metadata`, `/v1/query`, `/v2/query`, `/console`, and `/v1/version` are blocked (`403`/`404`).
+
+- Hasura's allow-list is on: only the operations in `hasura/metadata/query_collections.yaml` run, sent exactly as stored there (introspection included, so point codegen at a local instance).
+- Anonymous callers resolve one active link by exact slug (`GetLinkBySlug`) and see no owner or click data.
+- Publishing (`CreateLink`) and repointing (`UpdateLink`) require an active account whose role is in the trusted list in `links_links.yaml` (admin by default). Other accounts can list and delete their own links.
+- The database accepts only absolute `http(s)` target URLs of at most 2048 characters without userinfo, slugs of 1–64 letters, digits, `-` and `_`, descriptions of at most 2000 characters, and at most 1000 links per account (`links.max_links_per_user`). These field rules apply when a link is created and when an update changes its target URL, slug, description or metadata, so links stored before them keep resolving and counting clicks until one of those fields is changed.
 
 ### Example Query (`GetLinkBySlug`)
 
@@ -170,7 +175,6 @@ query GetLinkBySlug($slug: String!) {
     target_url
     title
     description
-    clicks
   }
 }
 ```

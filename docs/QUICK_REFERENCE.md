@@ -91,11 +91,12 @@ curl -fsS -X POST https://api.mikeodnis.dev/v1/media/sign \
 ```
 
 ### GraphQL Query (Links)
+Only the operations in `hasura/metadata/query_collections.yaml` run, sent exactly as stored there.
+Resolving a link by slug needs no token:
 ```bash
 curl -fsS -X POST https://api.mikeodnis.dev/v1/links/graphql \
-  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"query":"query { links_links { id slug target_url } }"}'
+  -d '{"query":"query GetLinkBySlug($slug: String!) {\n  links_links(where: {slug: {_eq: $slug}, is_active: {_eq: true}}) {\n    id\n    slug\n    target_url\n    title\n    description\n  }\n}\n","variables":{"slug":"<slug>"}}'
 ```
 
 ## Environment Variables

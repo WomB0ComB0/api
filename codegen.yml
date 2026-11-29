@@ -1,4 +1,5 @@
-schema: https://api.mikeodnis.dev/v1/links/graphql
+# Production runs Hasura with its allow-list on, which refuses introspection; use the local stack.
+schema: http://localhost/v1/links/graphql
 documents: 'src/**/*.graphql'
 generates:
   generated/graphql.ts:
