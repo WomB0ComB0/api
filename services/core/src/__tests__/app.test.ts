@@ -107,7 +107,12 @@ describe('Core API Service (Elysia + Eden Treaty)', () => {
     const statusRes = await api.v1.core.status.get();
     expect(statusRes.status).toBe(200);
     expect(statusRes.data?.status).toBe('ok');
-    expect(statusRes.data?.memory_mb.rss).toBeGreaterThan(0);
+
+    // /status is public: it names the service and version, and nothing about the runtime, the
+    // environment or the rate limiter.
+    const rawStatus = await app.handle(new Request('http://localhost/v1/core/status'));
+    expect(rawStatus.headers.get('cache-control')).toBe('no-store');
+    expect(await rawStatus.json()).toEqual({ status: 'ok', service: 'core', version: '1.0.0' });
 
     const versionRes = await api.v1.core.version.get();
     expect(versionRes.status).toBe(200);

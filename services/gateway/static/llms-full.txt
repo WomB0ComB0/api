@@ -29,7 +29,7 @@ Created via `POST /v1/core/auth/api-keys` (Bearer JWT required) with up to 4 uni
 ### Core API (`/v1/core`)
 - `GET /v1/core/health` — Liveness probe
 - `GET /v1/core/health/ready` — PostgreSQL readiness probe (2s coalesced cache)
-- `GET /v1/core/status` — Runtime uptime, memory RSS, and distributed Redis rate-limiter telemetry (`no-store`)
+- `GET /v1/core/status` — Public service status: service name and version (`no-store`)
 - `GET /v1/core/version`, `GET /v1/core/info` — Build metadata and companion URLs
 - `GET /v1/core/openapi.json`, `GET /v1/core/docs` — OpenAPI 3.1 schema and Scalar UI
 - `POST /v1/core/auth/register` — Create account (`email`, `name`, `password` >= 10 chars)

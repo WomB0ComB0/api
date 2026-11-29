@@ -52,7 +52,7 @@ X-API-Key: mk_live_...
 ### Utility & Health
 - `GET /health` — Liveness probe
 - `GET /health/ready` — PostgreSQL readiness probe (2-second coalesced cache)
-- `GET /status` — Uptime, memory RSS, and distributed Upstash Redis rate-limiter status (`Cache-Control: no-store`)
+- `GET /status` — Public service status: service name and version (`Cache-Control: no-store`)
 - `GET /version`, `GET /info` — Build metadata & companion URLs
 - `GET /openapi.json`, `GET /docs` — OpenAPI 3.1 schema & Scalar UI
 

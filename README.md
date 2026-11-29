@@ -221,7 +221,7 @@ Pushing an annotated SemVer tag (`vX.Y.Z`) or triggering `workflow_dispatch` run
 
 - **Zero known CVEs**: Enforced on every push & weekly via `bun audit --audit-level=high` (`core-service`) and `govulncheck ./...` (`media-service`, Go `1.26.11`), plus `zizmor` GitHub Actions supply-chain hardening and strict `--frozen-lockfile` Docker builds.
 - **Distributed Rate Limiting (IETF `RateLimit-*` + `Retry-After`)**:
-  - `core-service`: Multi-policy router (`auth` `10/60s` always keyed by non-spoofable right-to-left XFF client IP; `auth-keys` `20/60s` keyed by verified JWT/IP; `write` `30/60s` and `read` `100/60s` using verified HS256 JWT or dual outer-IP + `apikey:<sha256-16>` keying to block fake-key floods; health/OpenAPI exempt), atomic 1-RTT Upstash Redis Lua sliding-window counter (`250ms` timeout + circuit breaker) with bounded LRU weighted sliding-window fallback, and live `rate_limiter` telemetry on `GET /v1/core/status` (`no-store`).
+  - `core-service`: Multi-policy router (`auth` `10/60s` always keyed by non-spoofable right-to-left XFF client IP; `auth-keys` `20/60s` keyed by verified JWT/IP; `write` `30/60s` and `read` `100/60s` using verified HS256 JWT or dual outer-IP + `apikey:<sha256-16>` keying to block fake-key floods; health/OpenAPI exempt), atomic 1-RTT Upstash Redis Lua sliding-window counter (`250ms` timeout + circuit breaker) with bounded LRU weighted sliding-window fallback.
   - `media-service`: Bounded weighted sliding-window limiter with outer IP ceiling (`120/60s`, fail-closed private-mesh XFF) plus post-JWT per-user cost tiers (`20/60s` on `POST /upload`, `/presign`, `/assets/confirm`, `/purge`, and `DELETE /assets/{id}`; `100/60s` on reads/sign; health/OpenAPI exempt).
   - `gateway` → `cdn-worker`: Caddy forwards `{client_ip}` paired with a shared `GATEWAY_PROXY_SECRET` (`X-Gateway-Proxy-Secret` constant-time verified in `cdn-worker`) so `cdn.mikeodnis.dev` enforces isolated per-visitor edge rate limits.
 - **Authentication, Upload & Gateway Hardening**:
@@ -251,7 +251,7 @@ Pushing an annotated SemVer tag (`vX.Y.Z`) or triggering `workflow_dispatch` run
 ### Core Service (`/v1/core`)
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| `GET`/`HEAD` | `/v1/core`, `/status`, `/version`, `/info` | Public | Root, runtime memory/uptime, version, metadata |
+| `GET`/`HEAD` | `/v1/core`, `/status`, `/version`, `/info` | Public | Root, public status, version, metadata |
 | `GET`/`HEAD` | `/v1/core/health`, `/v1/core/health/ready` | Public | Liveness & 2s coalesced PostgreSQL readiness probes (`no-store`) |
 | `GET` | `/v1/core/docs`, `/v1/core/openapi.json` | Public | Scalar OpenAPI 3.1 UI & raw JSON spec |
 | `POST` | `/v1/core/auth/register` | Public | Create account + issue JWT & refresh token (1 CTE) |
