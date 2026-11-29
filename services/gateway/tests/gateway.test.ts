@@ -47,6 +47,14 @@ const STATIC_DIR = join(import.meta.dir, '..', 'static');
 // digest. Change both copies and both pins together.
 const SUBDOMAIN_CSS_SHA256 = 'bfbe620cd8e9879fcb20468b24b68e41248e99eb6f1c39609437e60b89ba44d2';
 
+// static/docs.html loads one pinned Scalar release with this integrity hash, and the /docs CSP
+// allows that exact file and no other path on the CDN. services/core pins the same file for
+// /v1/core/docs. Change the version, the hash and both CSPs together.
+const SCALAR_BUNDLE_URL =
+  'https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.85.0/dist/browser/standalone.js';
+const SCALAR_BUNDLE_INTEGRITY =
+  'sha384-AFQZ3EtrUL5WZ6bmH4IJDGTnipFpTk1ot4TwMFuHfnV6KGSF31Q2aXGNuyhu0nNZ';
+
 const FONTS = ['geist-v1.9-latin.woff2', 'geist-mono-v1.9-latin.woff2'];
 const FONT_CACHE = 'public, max-age=31536000, immutable';
 const PAGE_CACHE = 'public, max-age=300';
@@ -514,6 +522,25 @@ describe('static routes', () => {
     expect(csp['frame-ancestors']).toEqual(["'none'"]);
     expect(csp['object-src']).toEqual(["'none'"]);
     expect(effectiveSources(csp, 'font-src')).toContain("'self'");
+  });
+
+  test('/docs loads only the pinned Scalar bundle, with SRI, and its CSP allows only that file', async () => {
+    const response = await get('/docs');
+    const csp = parseCsp(response.headers.get('content-security-policy') ?? '');
+    const html = await response.text();
+
+    // Attributes of every <script> that has a src. The configuration <script> has none.
+    const externalScripts = captures(html, /<script\b([^>]*)>/g)
+      .map((attributes) =>
+        Object.fromEntries(
+          [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map((match) => [match[1], match[2]]),
+        ),
+      )
+      .filter((attributes) => 'src' in attributes);
+    expect(externalScripts).toEqual([
+      { src: SCALAR_BUNDLE_URL, integrity: SCALAR_BUNDLE_INTEGRITY, crossorigin: 'anonymous' },
+    ]);
+    expect(csp['script-src']).toEqual(["'self'", "'unsafe-inline'", SCALAR_BUNDLE_URL]);
   });
 });
 

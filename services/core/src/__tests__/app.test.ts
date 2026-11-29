@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import type { Database } from '../db.js';
+import { SCALAR_BUNDLE } from '../plugins/docs.js';
 import { createInMemoryDb } from './support/inMemoryDb.js';
 
 function decodeJwtPayload(token: string): Record<string, unknown> {
@@ -68,6 +69,34 @@ describe('Core API Service (Elysia + Eden Treaty)', () => {
     const docsHtml = await docsRes.text();
     expect(docsHtml).toContain('/v1/core/openapi.json');
     expect(docsHtml).not.toContain('&quot;url&quot;:&quot;v1/core/openapi.json&quot;');
+    expect(spec.paths['/v1/core/docs']).toBeUndefined();
+  });
+
+  test('docs page loads one pinned Scalar bundle with SRI, and its CSP allows only that file', async () => {
+    const app = buildApp({ config: testConfig, db: createInMemoryDb() });
+
+    // An exact release of the package's own browser build: never a dist-tag such as @latest, and not
+    // a CDN-generated .min.js, whose bytes the CDN may change.
+    expect(SCALAR_BUNDLE.url).toMatch(
+      /^https:\/\/cdn\.jsdelivr\.net\/npm\/@scalar\/api-reference@\d+\.\d+\.\d+\/dist\/browser\/standalone\.js$/
+    );
+    expect(SCALAR_BUNDLE.integrity).toMatch(/^sha384-[A-Za-z0-9+/]{64}$/);
+
+    const docsRes = await app.handle(new Request('http://localhost/v1/core/docs'));
+    expect(docsRes.status).toBe(200);
+    expect(docsRes.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    const docsHtml = await docsRes.text();
+    const scriptSrcs = [...docsHtml.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((match) => match[1]);
+    expect(scriptSrcs).toEqual([SCALAR_BUNDLE.url]);
+    expect(docsHtml).toContain(
+      `<script src="${SCALAR_BUNDLE.url}" integrity="${SCALAR_BUNDLE.integrity}" crossorigin="anonymous"></script>`
+    );
+
+    const scriptSrc = (docsRes.headers.get('content-security-policy') ?? '')
+      .split(';')
+      .map((directive) => directive.trim().split(/\s+/))
+      .find(([name]) => name === 'script-src');
+    expect(scriptSrc).toEqual(['script-src', "'self'", "'unsafe-inline'", SCALAR_BUNDLE.url]);
   });
 
   test('utility endpoints, HEAD probes, security headers, Server-Timing, and X-Request-ID', async () => {
