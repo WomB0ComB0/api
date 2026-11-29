@@ -47,14 +47,20 @@ func InitTelemetry(endpoint, serviceName string) (func(context.Context) error, e
 		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
 
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithResource(res),
-	)
+	tp := newTracerProvider(exporter, res)
 
 	otel.SetTracerProvider(tp)
 
 	return tp.Shutdown, nil
+}
+
+// newTracerProvider batches spans to exporter through a RedactingExporter, so client addresses,
+// credentials and other personal data never leave the service.
+func newTracerProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktrace.TracerProvider {
+	return sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(NewRedactingExporter(exporter)),
+		sdktrace.WithResource(res),
+	)
 }
 
 func resolveTracesURL(raw string) string {
