@@ -81,6 +81,7 @@ func (h *MediaHandler) PresignUpload(w http.ResponseWriter, r *http.Request) {
 		Filename    string `json:"filename"`
 		ContentType string `json:"content_type"`
 		Visibility  string `json:"visibility"`
+		Size        int64  `json:"size"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeAppError(w, err)
@@ -92,6 +93,7 @@ func (h *MediaHandler) PresignUpload(w http.ResponseWriter, r *http.Request) {
 		Filename:    body.Filename,
 		ContentType: body.ContentType,
 		Visibility:  body.Visibility,
+		Size:        body.Size,
 	})
 	if err != nil {
 		writeAppError(w, err)

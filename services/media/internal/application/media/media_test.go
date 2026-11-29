@@ -24,6 +24,7 @@ type memStore struct {
 	types           map[string]string
 	etags           map[string]string
 	mutateOnReadKey string // simulates concurrent TOCTOU PUT during ConfirmUpload
+	presignedSize   int64  // Content-Length bound into the last presigned PUT
 }
 
 func (m *memStore) etagOf(key string) string {
@@ -104,7 +105,8 @@ func (m *memStore) ListObjects(_ context.Context, prefix string, _ int32) ([]por
 	return out, nil
 }
 
-func (m *memStore) PresignPutObject(_ context.Context, key, _ string, _ time.Duration) (string, error) {
+func (m *memStore) PresignPutObject(_ context.Context, key, _ string, contentLength int64, _ time.Duration) (string, error) {
+	m.presignedSize = contentLength
 	return "https://r2.local/" + key, nil
 }
 
@@ -316,6 +318,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "photo.png",
 		ContentType: "image/png",
+		Size:        64,
 	})
 	if err != nil {
 		t.Fatalf("presign failed: %v", err)
@@ -418,6 +421,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "race.png",
 		ContentType: "image/png",
+		Size:        int64(len(validPNG)),
 	})
 	if err != nil {
 		t.Fatalf("presign race failed: %v", err)
@@ -485,6 +489,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "notes.txt",
 		ContentType: "text/plain",
+		Size:        int64(len(splitUTF8Txt)),
 	})
 	if err != nil {
 		t.Fatalf("presign txt failed: %v", err)
@@ -532,6 +537,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "book.pdf",
 		ContentType: "application/pdf",
+		Size:        int64(len(evilPDF)),
 	})
 	if err != nil {
 		t.Fatalf("presign pdf failed: %v", err)
@@ -568,5 +574,5 @@ func (*failingSaveRepo) Save(context.Context, *model.Asset) (*model.Asset, error
 
 type noopPurger struct{}
 
-func (*noopPurger) Configured() bool                             { return true }
-func (*noopPurger) PurgeURLs(context.Context, []string) error    { return nil }
+func (*noopPurger) Configured() bool                          { return true }
+func (*noopPurger) PurgeURLs(context.Context, []string) error { return nil }

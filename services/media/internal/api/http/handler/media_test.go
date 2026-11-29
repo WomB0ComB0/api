@@ -101,7 +101,10 @@ func (m *memoryStore) ListObjects(_ context.Context, prefix string, _ int32) ([]
 	return out, nil
 }
 
-func (m *memoryStore) PresignPutObject(_ context.Context, key, _ string, _ time.Duration) (string, error) {
+func (m *memoryStore) PresignPutObject(_ context.Context, key, _ string, contentLength int64, _ time.Duration) (string, error) {
+	if contentLength <= 0 {
+		return "", errors.New("content length required")
+	}
 	return "https://r2.example.com/presigned/" + key, nil
 }
 
@@ -306,7 +309,7 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 	router := newTestRouter(factory)
 	user1 := uuid.NewString()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp"}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","size":12}`))
 	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -316,6 +319,9 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 
 	var pre media.PresignOutput
 	_ = json.Unmarshal(rec.Body.Bytes(), &pre)
+	if pre.Size != 12 || pre.RequiredHeaders["Content-Length"] != "12" || pre.RequiredHeaders["Content-Type"] != "image/webp" {
+		t.Fatalf("expected size-bound presign response, got %+v", pre)
+	}
 	store.objects[pre.Key] = []byte("RIFF....WEBP")
 	store.types[pre.Key] = "image/webp"
 
@@ -331,12 +337,21 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 	}
 
 	// Unknown JSON fields and trailing JSON smuggling must be rejected with 400
-	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","user_id":"other"}`))
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","size":12,"user_id":"other"}`))
 	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unknown JSON field, got %d", rec.Code)
+	}
+
+	// Presign without a declared size is refused
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp"}`))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for presign without size, got %d", rec.Code)
 	}
 }
 

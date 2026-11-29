@@ -27,6 +27,8 @@ type ObjectStore interface {
 	ReadObjectHead(ctx context.Context, key string, maxBytes int64, expectedETag string) ([]byte, error)
 	DeleteObject(ctx context.Context, key string) error
 	ListObjects(ctx context.Context, prefix string, maxKeys int32) ([]ObjectInfo, error)
-	PresignPutObject(ctx context.Context, key string, contentType string, ttl time.Duration) (string, error)
+	// PresignPutObject signs a PUT URL bound to contentType and to an exact Content-Length, so the
+	// storage provider rejects uploads of any other size. contentLength must be positive.
+	PresignPutObject(ctx context.Context, key string, contentType string, contentLength int64, ttl time.Duration) (string, error)
 	HealthCheck(ctx context.Context) error
 }

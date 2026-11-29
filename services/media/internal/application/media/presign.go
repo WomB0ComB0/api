@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,15 +17,33 @@ import (
 )
 
 type PresignUploadUseCase struct {
-	store      port.ObjectStore
-	cdnBaseURL string
+	store          port.ObjectStore
+	cdnBaseURL     string
+	maxUploadBytes int64
 }
 
-func NewPresignUploadUseCase(store port.ObjectStore, cdnBaseURL string) *PresignUploadUseCase {
-	return &PresignUploadUseCase{
-		store:      store,
-		cdnBaseURL: strings.TrimRight(cdnBaseURL, "/"),
+func NewPresignUploadUseCase(store port.ObjectStore, cdnBaseURL string, maxUploadBytes int64) *PresignUploadUseCase {
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = 100 << 20
 	}
+	return &PresignUploadUseCase{
+		store:          store,
+		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
+		maxUploadBytes: maxUploadBytes,
+	}
+}
+
+// presignSizeLimit is the largest declared size a presigned PUT may carry for ext; it matches the
+// limits ConfirmUpload enforces so an upload that would be refused at confirm is never signed.
+func presignSizeLimit(ext string, maxUploadBytes int64) int64 {
+	limit := maxUploadBytes
+	if ext == ".svg" && model.MaxSVGBytes < limit {
+		limit = model.MaxSVGBytes
+	}
+	if ext == ".zip" && model.MaxZIPBytes < limit {
+		limit = model.MaxZIPBytes
+	}
+	return limit
 }
 
 func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*PresignOutput, error) {
@@ -43,10 +62,16 @@ func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*
 	if err != nil {
 		return nil, err
 	}
+	if in.Size <= 0 {
+		return nil, apperr.Validation("size is required and must be the exact upload size in bytes")
+	}
+	if limit := presignSizeLimit(filename.Ext, uc.maxUploadBytes); in.Size > limit {
+		return nil, apperr.TooLarge(fmt.Sprintf("declared size exceeds maximum allowed size (%d bytes)", limit))
+	}
 
 	stagingKey := model.BuildStagingKey(visibility, in.Actor.UserID, uuid.NewString()+filename.Ext)
 	finalKey := strings.TrimPrefix(stagingKey, "staging/")
-	uploadURL, err := uc.store.PresignPutObject(ctx, stagingKey, contentType, DefaultPresignTTL)
+	uploadURL, err := uc.store.PresignPutObject(ctx, stagingKey, contentType, in.Size, DefaultPresignTTL)
 	if err != nil {
 		return nil, apperr.External("failed to generate presigned upload URL", err)
 	}
@@ -57,7 +82,12 @@ func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*
 		Key:        stagingKey,
 		PublicURL:  fmt.Sprintf("%s/%s", uc.cdnBaseURL, finalKey),
 		Visibility: string(visibility),
-		ExpiresAt:  time.Now().UTC().Add(DefaultPresignTTL),
+		Size:       in.Size,
+		RequiredHeaders: map[string]string{
+			"Content-Type":   contentType,
+			"Content-Length": strconv.FormatInt(in.Size, 10),
+		},
+		ExpiresAt: time.Now().UTC().Add(DefaultPresignTTL),
 	}, nil
 }
 

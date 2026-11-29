@@ -54,11 +54,35 @@ func OpenAPISpec(w http.ResponseWriter, _ *http.Request) {
 			"/presign": map[string]any{
 				"post": map[string]any{
 					"tags":     []string{"media"},
-					"summary":  "Generate direct-to-R2 presigned PUT URL targeting non-servable staging/* prefix",
+					"summary":  "Generate direct-to-R2 presigned PUT URL targeting non-servable staging/* prefix, bound to the declared size",
 					"security": []map[string][]string{{"bearerAuth": {}}},
+					"requestBody": map[string]any{
+						"required": true,
+						"content": map[string]any{
+							"application/json": map[string]any{
+								"schema": map[string]any{
+									"type":     "object",
+									"required": []string{"filename", "size"},
+									"properties": map[string]any{
+										"filename":     map[string]any{"type": "string"},
+										"content_type": map[string]any{"type": "string"},
+										"visibility":   map[string]any{"type": "string", "enum": []string{"public", "private"}},
+										"size": map[string]any{
+											"type":        "integer",
+											"format":      "int64",
+											"minimum":     1,
+											"description": "Exact upload size in bytes. It is signed into the URL, so the PUT must send this Content-Length.",
+										},
+									},
+									"additionalProperties": false,
+								},
+							},
+						},
+					},
 					"responses": map[string]any{
-						"200": map[string]any{"description": "Presigned staging upload URL generated"},
-						"400": map[string]any{"description": "Disallowed extension or MIME mismatch"},
+						"200": map[string]any{"description": "Presigned staging upload URL generated; required_headers lists the signed Content-Type and Content-Length"},
+						"400": map[string]any{"description": "Disallowed extension, MIME mismatch, or missing size"},
+						"413": map[string]any{"description": "Declared size exceeds maximum allowed size"},
 					},
 				},
 			},

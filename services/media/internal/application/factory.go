@@ -45,7 +45,7 @@ func (f *Factory) Upload() *media.UploadUseCase {
 }
 
 func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
-	return media.NewPresignUploadUseCase(f.store, f.cdnBaseURL)
+	return media.NewPresignUploadUseCase(f.store, f.cdnBaseURL, f.maxUploadBytes)
 }
 
 func (f *Factory) ConfirmUpload() *media.ConfirmUploadUseCase {
@@ -72,5 +72,5 @@ func (f *Factory) PurgeCache() *media.PurgeCacheUseCase {
 	return media.NewPurgeCacheUseCase(f.purger, f.cdnBaseURL)
 }
 
-func (f *Factory) ObjectStore() port.ObjectStore        { return f.store }
+func (f *Factory) ObjectStore() port.ObjectStore         { return f.store }
 func (f *Factory) AssetRepository() port.AssetRepository { return f.repo }
