@@ -30,14 +30,24 @@ const (
 	defaultDevJWTSecret     = "development-jwt-secret-change-me-32chars!"
 	defaultDevSigningSecret = "development-signing-secret-change-me-32b!"
 	defaultMaxUploadBytes   = 100 * 1024 * 1024 // 100MB
+
+	// EnvProduction is assumed when GO_ENV is unset, so a missing variable never enables dev defaults.
+	EnvProduction  = "production"
+	EnvDevelopment = "development"
+	EnvTest        = "test"
 )
 
+// IsDevEnv reports whether env explicitly opts into local-development defaults (dev secrets, localhost CORS).
+func IsDevEnv(env string) bool {
+	return env == EnvDevelopment || env == EnvTest
+}
+
 func Load() *Config {
-	env := getEnv("GO_ENV", "development")
+	env := strings.ToLower(strings.TrimSpace(getEnv("GO_ENV", EnvProduction)))
 
 	jwtDefault := ""
 	signingDefault := ""
-	if env != "production" {
+	if IsDevEnv(env) {
 		jwtDefault = defaultDevJWTSecret
 		signingDefault = defaultDevSigningSecret
 	}
@@ -81,19 +91,22 @@ func (c *Config) Validate() error {
 	if c.MaxUploadBytes <= 0 {
 		return fmt.Errorf("MAX_UPLOAD_BYTES must be positive")
 	}
-	if c.Env == "production" {
-		if len(c.JWTSecret) < 32 || c.JWTSecret == defaultDevJWTSecret {
-			return fmt.Errorf("JWT_SECRET must be a non-default secret of at least 32 bytes in production")
-		}
-		if len(c.SigningSecret) < 32 || c.SigningSecret == defaultDevSigningSecret {
-			return fmt.Errorf("SIGNING_SECRET must be a non-default secret of at least 32 bytes in production")
-		}
-		if c.JWTSecret == c.SigningSecret {
-			return fmt.Errorf("JWT_SECRET and SIGNING_SECRET must be distinct in production")
-		}
-		if c.R2Bucket == "" || c.R2Endpoint == "" || c.R2AccessKeyID == "" || c.R2SecretAccessKey == "" {
-			return fmt.Errorf("CLOUDFLARE_R2_BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY are required in production")
-		}
+	if IsDevEnv(c.Env) {
+		return nil
+	}
+	// Every environment other than an explicit GO_ENV=development|test (including an unset or
+	// misspelled GO_ENV) must supply real secrets and storage credentials.
+	if len(c.JWTSecret) < 32 || c.JWTSecret == defaultDevJWTSecret {
+		return fmt.Errorf("JWT_SECRET must be a non-default secret of at least 32 bytes unless GO_ENV is development or test")
+	}
+	if len(c.SigningSecret) < 32 || c.SigningSecret == defaultDevSigningSecret {
+		return fmt.Errorf("SIGNING_SECRET must be a non-default secret of at least 32 bytes unless GO_ENV is development or test")
+	}
+	if c.JWTSecret == c.SigningSecret {
+		return fmt.Errorf("JWT_SECRET and SIGNING_SECRET must be distinct unless GO_ENV is development or test")
+	}
+	if c.R2Bucket == "" || c.R2Endpoint == "" || c.R2AccessKeyID == "" || c.R2SecretAccessKey == "" {
+		return fmt.Errorf("CLOUDFLARE_R2_BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY are required unless GO_ENV is development or test")
 	}
 	return nil
 }
@@ -120,7 +133,7 @@ func parseOrigins(raw, env string) []string {
 		"https://news.mikeodnis.dev",
 		"https://links.mikeodnis.dev",
 	}
-	if env != "production" {
+	if IsDevEnv(env) {
 		origins = append(origins, "http://localhost:3000", "http://localhost:8080", "http://localhost")
 	}
 	return origins
