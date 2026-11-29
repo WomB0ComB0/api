@@ -478,6 +478,27 @@ describe('database checks on links', () => {
     expect(result.ok).toBe(false);
     expect(JSON.stringify(result.body)).toContain('links_field_sizes');
   });
+
+  test('metadata that is equal as JSON but longer as stored text is still checked', async () => {
+    const created = await sql(
+      `INSERT INTO links.links (user_id, slug, target_url, metadata)
+       VALUES ('${ADMIN}', '${slug('numeric-metadata')}', 'https://example.test/n', '{"n": 0}'::jsonb)`,
+    );
+    expect([created.ok, created.body.error]).toEqual([true, undefined]);
+    const longer = `{"n": 0.${'0'.repeat(5000)}}`;
+    const [equal] = await sqlRows(`SELECT ('{"n": 0}'::jsonb = '${longer}'::jsonb)::text`);
+    expect(equal).toEqual(['true']);
+
+    const result = await sql(
+      `UPDATE links.links SET metadata = '${longer}'::jsonb WHERE slug = '${slug('numeric-metadata')}'`,
+    );
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result.body)).toContain('links_field_sizes');
+    const [row] = await sqlRows(
+      `SELECT metadata::text FROM links.links WHERE slug = '${slug('numeric-metadata')}'`,
+    );
+    expect(row).toEqual(['{"n": 0}']);
+  });
 });
 
 describe('links stored before the field rules (legacy-rows.sql)', () => {
@@ -555,6 +576,14 @@ describe('links stored before the field rules (legacy-rows.sql)', () => {
 
     const touched = await sql(`UPDATE links.links SET clicks = clicks + 10, title = title WHERE id = '${mailtoId}'`);
     expect([touched.ok, touched.body.error]).toEqual([true, undefined]);
+
+    // Writing back the stored values of the checked fields changes nothing, so it is accepted.
+    const rewritten = await sql(
+      `UPDATE links.links SET target_url = target_url, slug = slug, description = description,
+              metadata = metadata
+       WHERE id = '${mailtoId}'`,
+    );
+    expect([rewritten.ok, rewritten.body.error]).toEqual([true, undefined]);
   });
 
   test('UpdateLink cannot change target_url or description to a refused value', async () => {

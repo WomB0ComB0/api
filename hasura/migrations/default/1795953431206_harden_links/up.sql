@@ -87,7 +87,9 @@ BEGIN
                   COLUMN = 'description', CONSTRAINT = 'links_field_sizes';
     END IF;
 
-    IF (is_insert OR NEW.metadata IS DISTINCT FROM OLD.metadata)
+    -- Compared as stored text: jsonb equality calls 1 and 1.000 equal although their text (which
+    -- the size rule measures) differs.
+    IF (is_insert OR NEW.metadata::text IS DISTINCT FROM OLD.metadata::text)
         AND NOT links.is_valid_metadata(NEW.metadata) THEN
         RAISE EXCEPTION 'links_field_sizes: metadata must be at most 4096 bytes as JSON text'
             USING ERRCODE = 'check_violation', SCHEMA = TG_TABLE_SCHEMA, TABLE = TG_TABLE_NAME,
