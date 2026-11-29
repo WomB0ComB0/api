@@ -134,9 +134,6 @@ export function createAuthModule(db: Database, config: AppConfig) {
     .post(
       '/api-keys',
       async ({ authUser, body }) => {
-        if (authUser.authType !== 'jwt') {
-          return status(403, { error: 'API keys cannot manage API keys; authenticate with a Bearer JWT' });
-        }
         if (body.name.trim().length === 0) {
           return status(400, { error: 'API key name must not be empty or whitespace-only' });
         }
@@ -147,7 +144,7 @@ export function createAuthModule(db: Database, config: AppConfig) {
         return status(201, created);
       },
       {
-        auth: true,
+        jwtAuth: true,
         body: AuthModel.createApiKeyBody,
         response: {
           201: AuthModel.createApiKeyResponse,
@@ -164,13 +161,10 @@ export function createAuthModule(db: Database, config: AppConfig) {
     .get(
       '/api-keys',
       async ({ authUser }) => {
-        if (authUser.authType !== 'jwt') {
-          return status(403, { error: 'API keys cannot list API keys; authenticate with a Bearer JWT' });
-        }
         return service.listApiKeys(authUser.id);
       },
       {
-        auth: true,
+        jwtAuth: true,
         response: {
           200: AuthModel.listApiKeysResponse,
           401: AuthModel.error,
@@ -185,9 +179,6 @@ export function createAuthModule(db: Database, config: AppConfig) {
     .delete(
       '/api-keys/:id',
       async ({ authUser, params }) => {
-        if (authUser.authType !== 'jwt') {
-          return status(403, { error: 'API keys cannot revoke API keys; authenticate with a Bearer JWT' });
-        }
         const revoked = await service.revokeApiKey(authUser.id, params.id);
         if (!revoked) {
           return status(404, { error: 'API key not found' });
@@ -195,7 +186,7 @@ export function createAuthModule(db: Database, config: AppConfig) {
         return status(204, undefined);
       },
       {
-        auth: true,
+        jwtAuth: true,
         params: AuthModel.idParam,
         response: {
           204: t.Void(),

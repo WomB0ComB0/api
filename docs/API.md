@@ -15,12 +15,20 @@ Authorization: Bearer <access_token>
 - Access tokens expire in **15 minutes** (`exp` claim is mandatory across all services).
 - Refresh tokens rotate atomically (single-use CTE) via `POST /v1/core/auth/refresh` (30-day TTL, `maxLength: 256`) and can be revoked via `POST /v1/core/auth/logout`.
 - Tokens include Hasura claims (`https://hasura.io/jwt/claims`) so the same JWT works across Core, Media, and Links GraphQL.
+- Core and Media verify with **HS256 only**; a token signed with HS384 or HS512, even with the right secret, is rejected.
+- New tokens carry `iss` and `aud`. No service requires them yet, so tokens issued before they were added keep working until they expire.
 
 ```json
 {
   "sub": "user-uuid",
   "email": "user@example.com",
   "role": "user",
+  "iss": "https://api.mikeodnis.dev",
+  "aud": [
+    "https://api.mikeodnis.dev/v1/core",
+    "https://api.mikeodnis.dev/v1/media",
+    "https://api.mikeodnis.dev/v1/links"
+  ],
   "https://hasura.io/jwt/claims": {
     "x-hasura-user-id": "user-uuid",
     "x-hasura-default-role": "user",
@@ -33,15 +41,16 @@ Authorization: Bearer <access_token>
 
 ### 2. Scoped API Keys (`mk_live_*`)
 
-Created via `POST /v1/core/auth/api-keys` (Bearer JWT required) with up to 4 unique scopes (`read`, `write`, `media`, `links`):
+Created via `POST /v1/core/auth/api-keys` (Bearer JWT required) with up to 4 unique scopes (`read`, `write`, `media`, `links`; default `["read"]`):
 
 ```http
 X-API-Key: mk_live_...
 ```
 
 - Stored as SHA-256 hashes at rest; the raw key is returned once upon creation.
-- API keys require the `read` scope for `GET /v1/core/auth/me` and `GET /v1/core/users/{id}`.
-- Account mutations, account deletion, API-key management, and admin routes require a **Bearer JWT** (API keys receive `403`).
+- API keys work only on `GET /v1/core/auth/me` and `GET /v1/core/users/{id}`, and only with the `read` scope.
+- `write`, `media` and `links` are reserved: they are accepted and stored, but nothing honors them yet, so they grant no access. Media and Links GraphQL accept only Bearer JWTs.
+- Account mutations, account deletion, API-key management, and admin routes require a **Bearer JWT** (a valid API key receives `403`). The OpenAPI spec lists only `bearerAuth` on these operations.
 
 ---
 

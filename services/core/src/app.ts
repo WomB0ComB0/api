@@ -165,7 +165,11 @@ export function buildApp(options: BuildAppOptions) {
                 type: 'apiKey',
                 in: 'header',
                 name: 'X-API-Key',
-                description: 'Scoped API key (mk_live_*) created via /v1/core/auth/api-keys',
+                description:
+                  'Scoped API key (mk_live_*) created via /v1/core/auth/api-keys. Accepted only by the ' +
+                  'operations that list this scheme (GET /v1/core/auth/me and GET /v1/core/users/{id}), ' +
+                  'and only when the key has the `read` scope. The other scopes are reserved and grant ' +
+                  'nothing yet. Media and Links GraphQL accept only Bearer JWTs.',
               },
             },
           },

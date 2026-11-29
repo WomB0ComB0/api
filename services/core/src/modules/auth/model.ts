@@ -7,6 +7,16 @@ export const ErrorResponse = t.Object({
 });
 
 export const RoleSchema = t.Union([t.Literal('user'), t.Literal('admin')]);
+
+// Only `read` is enforced anywhere. `write`, `media` and `links` stay accepted so existing clients that
+// send them keep working, and the spec says plainly that they grant nothing yet.
+export const API_KEY_SCOPES_DESCRIPTION = [
+  'Defaults to ["read"]. Only `read` is checked anywhere today: an API key needs it for',
+  'GET /v1/core/auth/me and GET /v1/core/users/{id}, the only operations that accept API keys.',
+  '`write`, `media` and `links` are reserved: they are accepted and stored, but nothing honors them,',
+  'so they grant no access. Media and Links GraphQL accept only Bearer JWTs.',
+].join(' ');
+
 export const ApiKeyScopeSchema = t.Union([
   t.Literal('read'),
   t.Literal('write'),
@@ -81,7 +91,14 @@ export const AuthModel = {
   meResponse: UserProfileSchema,
   createApiKeyBody: t.Object({
     name: t.String({ minLength: 1, maxLength: 100 }),
-    scopes: t.Optional(t.Array(ApiKeyScopeSchema, { minItems: 1, maxItems: 4, uniqueItems: true })),
+    scopes: t.Optional(
+      t.Array(ApiKeyScopeSchema, {
+        minItems: 1,
+        maxItems: 4,
+        uniqueItems: true,
+        description: API_KEY_SCOPES_DESCRIPTION,
+      })
+    ),
     expires_in_days: t.Optional(t.Integer({ minimum: 1, maximum: 365 })),
   }),
   createApiKeyResponse: t.Composite([

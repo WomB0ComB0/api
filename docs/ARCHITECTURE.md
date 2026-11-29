@@ -12,7 +12,7 @@
 
 | Shared Primitive | Owner | Consumers | Contract |
 | :--- | :--- | :--- | :--- |
-| `JWT_SECRET` (HS256, ≥32B) | `core-service` issues | `core-service`, `media-service`, `hasura` | Mandatory `exp` claim; includes `sub`, `email`, `role`, and `https://hasura.io/jwt/claims` |
+| `JWT_SECRET` (HS256, ≥32B) | `core-service` issues | `core-service`, `media-service`, `hasura` | HS256 only; mandatory `exp` claim; includes `sub`, `email`, `role`, `iss`, `aud` (signed, not yet required), and `https://hasura.io/jwt/claims` |
 | `SIGNING_SECRET` (≥32B) | `media-service` signs | `cdn-worker` verifies | `HMAC-SHA256("<path>:<unix_exp>")` as unpadded Base64URL, constant-time verified |
 | `GATEWAY_PROXY_SECRET` (32B) | `gateway` (Caddy) injects | `cdn-worker` verifies | Constant-time matched via `X-Gateway-Proxy-Secret` so `X-Gateway-Client-IP` gives per-visitor CDN rate limiting behind Railway |
 | Public R2 Prefix | `media-service` writes | `cdn-worker` serves | `assets/<user_id>/<hash><ext>` → `https://cdn.mikeodnis.dev/assets/...` (`immutable`, 1y TTL; SVGs sandboxed with strict CSP) |
@@ -59,7 +59,7 @@ Key security invariants in Media Service:
 ## 5. Core Service — Elysia Best Practices
 
 - **Feature Modules:** `src/modules/{utility,health,auth,users}` separate `model.ts` (TypeBox `t` schemas + `UnwrapSchema`), `service.ts` (pure business logic decoupled from Elysia `Context`), and `index.ts` (Elysia controller).
-- **Macros & Auth:** Named, scoped macros (`auth: true`, `admin: true`) in `src/plugins/auth.ts` enforce mandatory JWT `exp`, `read`-scope enforcement on API keys, and JWT-only mutations/admin access.
+- **Macros & Auth:** Named, scoped macros (`auth: true`, `jwtAuth: true`, `admin: true`) in `src/plugins/auth.ts` enforce HS256-only verification with a mandatory JWT `exp`, and JWT-only mutations/admin access (`jwtAuth`, which `admin` builds on, refuses API keys, and its operations list only `bearerAuth` in the OpenAPI spec). Handlers enforce the `read` scope on API keys.
 - **Security Headers & Rate Limits:** Global `onRequest` security headers + `Cache-Control: no-store` on all `2xx`/`4xx`/`5xx`, distributed Upstash Redis rate limiting with dual IP + API-key buckets, and 2-second coalesced `/health/ready`.
 - **Production Binary:** Built with `bun install --frozen-lockfile` and `bun build --compile --minify-whitespace --minify-syntax --target bun --external pg`.
 
