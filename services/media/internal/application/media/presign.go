@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,15 +17,43 @@ import (
 )
 
 type PresignUploadUseCase struct {
-	store      port.ObjectStore
-	cdnBaseURL string
+	store          port.ObjectStore
+	repo           port.AssetRepository
+	cdnBaseURL     string
+	maxUploadBytes int64
+	policy         UploadPolicy
 }
 
-func NewPresignUploadUseCase(store port.ObjectStore, cdnBaseURL string) *PresignUploadUseCase {
-	return &PresignUploadUseCase{
-		store:      store,
-		cdnBaseURL: strings.TrimRight(cdnBaseURL, "/"),
+func NewPresignUploadUseCase(
+	store port.ObjectStore,
+	repo port.AssetRepository,
+	cdnBaseURL string,
+	maxUploadBytes int64,
+	policy UploadPolicy,
+) *PresignUploadUseCase {
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = 100 << 20
 	}
+	return &PresignUploadUseCase{
+		store:          store,
+		repo:           repo,
+		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
+		maxUploadBytes: maxUploadBytes,
+		policy:         policy.Normalized(),
+	}
+}
+
+// presignSizeLimit is the largest declared size a presigned PUT may carry for ext; it matches the
+// limits ConfirmUpload enforces so an upload that would be refused at confirm is never signed.
+func presignSizeLimit(ext string, maxUploadBytes int64) int64 {
+	limit := maxUploadBytes
+	if ext == ".svg" && model.MaxSVGBytes < limit {
+		limit = model.MaxSVGBytes
+	}
+	if ext == ".zip" && model.MaxZIPBytes < limit {
+		limit = model.MaxZIPBytes
+	}
+	return limit
 }
 
 func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*PresignOutput, error) {
@@ -39,14 +68,26 @@ func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*
 	if err != nil {
 		return nil, err
 	}
+	if err := uc.policy.authorize(in.Actor, visibility); err != nil {
+		return nil, err
+	}
 	contentType, err := model.ValidatePresignContentType(filename, in.ContentType)
 	if err != nil {
+		return nil, err
+	}
+	if in.Size <= 0 {
+		return nil, apperr.Validation("size is required and must be the exact upload size in bytes")
+	}
+	if limit := presignSizeLimit(filename.Ext, uc.maxUploadBytes); in.Size > limit {
+		return nil, apperr.TooLarge(fmt.Sprintf("declared size exceeds maximum allowed size (%d bytes)", limit))
+	}
+	if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, in.Size); err != nil {
 		return nil, err
 	}
 
 	stagingKey := model.BuildStagingKey(visibility, in.Actor.UserID, uuid.NewString()+filename.Ext)
 	finalKey := strings.TrimPrefix(stagingKey, "staging/")
-	uploadURL, err := uc.store.PresignPutObject(ctx, stagingKey, contentType, DefaultPresignTTL)
+	uploadURL, err := uc.store.PresignPutObject(ctx, stagingKey, contentType, in.Size, DefaultPresignTTL)
 	if err != nil {
 		return nil, apperr.External("failed to generate presigned upload URL", err)
 	}
@@ -57,7 +98,12 @@ func (uc *PresignUploadUseCase) Execute(ctx context.Context, in PresignInput) (*
 		Key:        stagingKey,
 		PublicURL:  fmt.Sprintf("%s/%s", uc.cdnBaseURL, finalKey),
 		Visibility: string(visibility),
-		ExpiresAt:  time.Now().UTC().Add(DefaultPresignTTL),
+		Size:       in.Size,
+		RequiredHeaders: map[string]string{
+			"Content-Type":   contentType,
+			"Content-Length": strconv.FormatInt(in.Size, 10),
+		},
+		ExpiresAt: time.Now().UTC().Add(DefaultPresignTTL),
 	}, nil
 }
 
@@ -68,6 +114,7 @@ type ConfirmUploadUseCase struct {
 	bus            event.EventBus
 	cdnBaseURL     string
 	maxUploadBytes int64
+	policy         UploadPolicy
 }
 
 func NewConfirmUploadUseCase(
@@ -77,6 +124,7 @@ func NewConfirmUploadUseCase(
 	bus event.EventBus,
 	cdnBaseURL string,
 	maxUploadBytes int64,
+	policy UploadPolicy,
 ) *ConfirmUploadUseCase {
 	if maxUploadBytes <= 0 {
 		maxUploadBytes = 100 << 20
@@ -91,6 +139,7 @@ func NewConfirmUploadUseCase(
 		bus:            bus,
 		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
 		maxUploadBytes: maxUploadBytes,
+		policy:         policy.Normalized(),
 	}
 }
 
@@ -112,6 +161,12 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 		return nil, apperr.Validation("confirmed filename extension does not match object key extension")
 	}
 	if err := model.ValidateMetadata(in.Metadata); err != nil {
+		return nil, err
+	}
+	// Re-check the policy at confirm time: the role may have changed since the URL was signed.
+	// The staging key is owned by this actor (ValidateStagingKey), so removing it is safe.
+	if err := uc.policy.authorize(in.Actor, visibility); err != nil {
+		_ = uc.store.DeleteObject(ctx, cleanKey)
 		return nil, err
 	}
 
@@ -141,6 +196,10 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 	if filename.Ext == ".zip" && meta.Size > model.MaxZIPBytes {
 		_ = uc.store.DeleteObject(ctx, cleanKey)
 		return nil, apperr.TooLarge("ZIP archive exceeds maximum inspectable size (32 MiB)")
+	}
+	if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, meta.Size); err != nil {
+		_ = uc.store.DeleteObject(ctx, cleanKey)
+		return nil, err
 	}
 
 	// Read 512 + 1 sentinel byte for non-active formats so split multi-byte UTF-8 runes at byte 512 are recognized.

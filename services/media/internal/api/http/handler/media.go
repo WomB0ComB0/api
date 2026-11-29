@@ -41,6 +41,11 @@ func actorFromRequest(r *http.Request) media.Actor {
 }
 
 func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
+	// Refuse accounts that may not upload at all before parsing (and spooling) the multipart body.
+	if !h.factory.UploadPolicy().CanUpload(middleware.GetUserRole(r.Context())) {
+		writeAppError(w, apperr.Forbidden("uploads are restricted to trusted accounts"))
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes+(1<<20))
 	if err := r.ParseMultipartForm(multipartMemoryLimit); err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -81,6 +86,7 @@ func (h *MediaHandler) PresignUpload(w http.ResponseWriter, r *http.Request) {
 		Filename    string `json:"filename"`
 		ContentType string `json:"content_type"`
 		Visibility  string `json:"visibility"`
+		Size        int64  `json:"size"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeAppError(w, err)
@@ -92,6 +98,7 @@ func (h *MediaHandler) PresignUpload(w http.ResponseWriter, r *http.Request) {
 		Filename:    body.Filename,
 		ContentType: body.ContentType,
 		Visibility:  body.Visibility,
+		Size:        body.Size,
 	})
 	if err != nil {
 		writeAppError(w, err)

@@ -190,10 +190,16 @@ func (s *ObjectStore) ListObjects(ctx context.Context, prefix string, maxKeys in
 	return items, nil
 }
 
-func (s *ObjectStore) PresignPutObject(ctx context.Context, key string, contentType string, ttl time.Duration) (string, error) {
+func (s *ObjectStore) PresignPutObject(ctx context.Context, key string, contentType string, contentLength int64, ttl time.Duration) (string, error) {
+	if contentLength <= 0 {
+		return "", fmt.Errorf("presigned PUT requires a positive content length")
+	}
+	// Setting ContentLength adds content-length to X-Amz-SignedHeaders, so a PUT whose body size
+	// differs from the declared size fails signature verification.
 	input := &s3.PutObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(key),
+		ContentLength: aws.Int64(contentLength),
 	}
 	if contentType != "" {
 		input.ContentType = aws.String(contentType)

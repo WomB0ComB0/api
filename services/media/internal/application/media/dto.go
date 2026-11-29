@@ -67,15 +67,20 @@ type PresignInput struct {
 	Filename    string
 	ContentType string
 	Visibility  string
+	// Size is the exact number of bytes the client will PUT; it is bound into the signature.
+	Size int64
 }
 
 type PresignOutput struct {
-	UploadURL  string    `json:"upload_url"`
-	URL        string    `json:"url"`
-	Key        string    `json:"key"`
-	PublicURL  string    `json:"public_url"`
-	Visibility string    `json:"visibility"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	UploadURL  string `json:"upload_url"`
+	URL        string `json:"url"`
+	Key        string `json:"key"`
+	PublicURL  string `json:"public_url"`
+	Visibility string `json:"visibility"`
+	Size       int64  `json:"size"`
+	// RequiredHeaders lists the signed headers the PUT must send with exactly these values.
+	RequiredHeaders map[string]string `json:"required_headers"`
+	ExpiresAt       time.Time         `json:"expires_at"`
 }
 
 type ConfirmUploadInput struct {

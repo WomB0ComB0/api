@@ -127,6 +127,20 @@ func TestFilenameAndUploadTypeSafety(t *testing.T) {
 		`<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" to="javascript:alert(1)"/></svg>`,
 		`<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/payload.svg#x"/></svg>`,
 		`<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/x.css);</style></svg>`,
+		// Namespace-prefixed elements and attributes
+		`<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/2000/svg"><x:foreignObject><body/></x:foreignObject></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml"><h:iframe src="https://evil.example"/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink"><s:use l:href="https://evil.example/x.svg#a"/></svg>`,
+		// Schemes split by characters browsers strip from URLs (raw and entity-encoded)
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"java\tscript:alert(1)\"><rect width=\"9\" height=\"9\"/></a></svg>",
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"jav\r\nascript:alert(1)\"><rect width=\"9\" height=\"9\"/></a></svg>",
+		`<svg xmlns="http://www.w3.org/2000/svg"><a href="java&#x09;script:alert(1)"><rect width="9" height="9"/></a></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><a href="vb&#10;script:msgbox(1)"><rect width="9" height="9"/></a></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><image href="da&#x0A;ta:image/svg+xml;base64,PHN2Zz4="/></svg>`,
+		`<svg xmlns="http://www.w3.org/2000/svg"><image href="data:text/ht&#9;ml,x"/></svg>`,
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"><use href=\"ht\ttps://evil.example/x.svg#a\"/></svg>",
+		`<svg xmlns="http://www.w3.org/2000/svg"><use href="/&#x09;/evil.example/x.svg#a"/></svg>`,
 	} {
 		if _, err := ValidateUploadContent(svgFn, "image/svg+xml", []byte(badSVG)); !apperr.IsType(err, apperr.TypeValidation) {
 			t.Fatalf("expected malicious SVG rejection for %q, got %v", badSVG, err)
@@ -152,6 +166,12 @@ func TestFilenameAndUploadTypeSafety(t *testing.T) {
 	cleanSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></svg>`
 	if ct, err := ValidateUploadContent(svgFn, "image/svg+xml", []byte(cleanSVG)); err != nil || ct != "image/svg+xml" {
 		t.Fatalf("expected clean SVG acceptance, got ct=%q err=%v", ct, err)
+	}
+	// Namespaced but inert markup, and prose that merely mentions a scheme with a space, stay allowed.
+	inertSVG := `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">` +
+		`<defs><circle id="dot" r="2"/></defs><use xlink:href="#dot" x="4" y="4"/><text>Java Script: a talk</text></svg>`
+	if _, err := ValidateUploadContent(svgFn, "image/svg+xml", []byte(inertSVG)); err != nil {
+		t.Fatalf("expected inert namespaced SVG acceptance, got %v", err)
 	}
 
 	// AVIF, WOFF2, JSON canonical validation

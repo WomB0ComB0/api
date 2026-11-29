@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,5 +85,47 @@ func TestJWTAuthMiddleware(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for traversal sub claim, got %d", rec.Code)
+	}
+}
+
+func TestJWTAuthRoleClaim(t *testing.T) {
+	secret := strings.Repeat("k", 40) // built at runtime; not a real credential
+	var gotRole string
+	handler := JWTAuth(secret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRole = GetUserRole(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, tc := range []struct {
+		name string
+		role any
+		want string
+	}{
+		{"admin", "admin", "admin"},
+		{"user", "user", "user"},
+		{"custom role passes through for allowlists", "editor", "editor"},
+		{"missing role", nil, "user"},
+		{"non-string role", 7, "user"},
+		{"uppercase is not normalized into admin", "Admin", "user"},
+		{"whitespace", " admin", "user"},
+		{"unsafe characters", "admin;drop", "user"},
+		{"too long", strings.Repeat("a", 33), "user"},
+	} {
+		claims := jwt.MapClaims{"sub": "user-123", "exp": time.Now().Add(time.Hour).Unix()}
+		if tc.role != nil {
+			claims["role"] = tc.role
+		}
+		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+		if err != nil {
+			t.Fatalf("%s: sign: %v", tc.name, err)
+		}
+		gotRole = ""
+		req := httptest.NewRequest(http.MethodGet, "/test", nil)
+		req.Header.Set("Authorization", "Bearer "+signed)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || gotRole != tc.want {
+			t.Fatalf("%s: expected 200 with role %q, got %d role %q", tc.name, tc.want, rec.Code, gotRole)
+		}
 	}
 }

@@ -24,6 +24,7 @@ type memStore struct {
 	types           map[string]string
 	etags           map[string]string
 	mutateOnReadKey string // simulates concurrent TOCTOU PUT during ConfirmUpload
+	presignedSize   int64  // Content-Length bound into the last presigned PUT
 }
 
 func (m *memStore) etagOf(key string) string {
@@ -104,7 +105,8 @@ func (m *memStore) ListObjects(_ context.Context, prefix string, _ int32) ([]por
 	return out, nil
 }
 
-func (m *memStore) PresignPutObject(_ context.Context, key, _ string, _ time.Duration) (string, error) {
+func (m *memStore) PresignPutObject(_ context.Context, key, _ string, contentLength int64, _ time.Duration) (string, error) {
+	m.presignedSize = contentLength
 	return "https://r2.local/" + key, nil
 }
 
@@ -176,6 +178,18 @@ func (m *memRepo) ListByUser(_ context.Context, userID string, limit, offset int
 	return all[offset:end], total, nil
 }
 
+func (m *memRepo) UsageByUser(_ context.Context, userID string) (int, int64, error) {
+	m.queries++
+	objects, used := 0, int64(0)
+	for _, a := range m.assets {
+		if a.UserID == userID {
+			objects++
+			used += a.SizeBytes
+		}
+	}
+	return objects, used, nil
+}
+
 func (m *memRepo) Delete(_ context.Context, id string) error {
 	m.queries++
 	if _, ok := m.assets[id]; !ok {
@@ -207,7 +221,8 @@ func TestApplicationUseCasesAndDomainEvents(t *testing.T) {
 
 	factory := application.NewFactory(store, repo, nil, nil, bus, "https://cdn.mikeodnis.dev", 10<<20)
 
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	// Uploads are limited to trusted roles (admin by default); u2 is an ordinary account.
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 	u2 := media.Actor{UserID: uuid.NewString(), Role: "user"}
 
 	// Upload public asset
@@ -251,7 +266,7 @@ func TestListAssetsIsNPlusOneFree(t *testing.T) {
 	repo := &memRepo{assets: map[string]*model.Asset{}}
 	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
 
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 	ids := make([]string, 0, 20)
 	for i := 0; i < 20; i++ {
 		out, err := factory.Upload().Execute(context.Background(), media.UploadInput{
@@ -294,7 +309,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 	store := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
 	repo := &memRepo{assets: map[string]*model.Asset{}}
 	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 1024)
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 
 	// 1. Late-body SVG <script> past byte 512 must be rejected before R2 PutObject
 	padding := strings.Repeat(" ", 600)
@@ -316,6 +331,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "photo.png",
 		ContentType: "image/png",
+		Size:        64,
 	})
 	if err != nil {
 		t.Fatalf("presign failed: %v", err)
@@ -418,6 +434,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "race.png",
 		ContentType: "image/png",
+		Size:        int64(len(validPNG)),
 	})
 	if err != nil {
 		t.Fatalf("presign race failed: %v", err)
@@ -485,6 +502,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "notes.txt",
 		ContentType: "text/plain",
+		Size:        int64(len(splitUTF8Txt)),
 	})
 	if err != nil {
 		t.Fatalf("presign txt failed: %v", err)
@@ -502,8 +520,9 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 	// 9. Nemesis Round 7: SignURL must reject query-injected / empty-leaf keys for both user and admin
 	signer := &stubSigner{}
 	signFactory := application.NewFactory(store, repo, signer, nil, nil, "https://cdn.mikeodnis.dev", 1024)
+	plainUser := media.Actor{UserID: uuid.NewString(), Role: "user"}
 	admin := media.Actor{UserID: uuid.NewString(), Role: "admin"}
-	for _, actor := range []media.Actor{u1, admin} {
+	for _, actor := range []media.Actor{plainUser, admin} {
 		for _, badKey := range []string{
 			"private/" + actor.UserID + "/",
 			"private/" + actor.UserID + "/doc.pdf?exp=9999999999",
@@ -532,6 +551,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 		Actor:       u1,
 		Filename:    "book.pdf",
 		ContentType: "application/pdf",
+		Size:        int64(len(evilPDF)),
 	})
 	if err != nil {
 		t.Fatalf("presign pdf failed: %v", err)
@@ -568,5 +588,5 @@ func (*failingSaveRepo) Save(context.Context, *model.Asset) (*model.Asset, error
 
 type noopPurger struct{}
 
-func (*noopPurger) Configured() bool                             { return true }
-func (*noopPurger) PurgeURLs(context.Context, []string) error    { return nil }
+func (*noopPurger) Configured() bool                          { return true }
+func (*noopPurger) PurgeURLs(context.Context, []string) error { return nil }

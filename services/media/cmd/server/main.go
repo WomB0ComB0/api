@@ -15,6 +15,7 @@ import (
 	"api/media/internal/adapter/telemetry"
 	httpapi "api/media/internal/api/http"
 	"api/media/internal/application"
+	"api/media/internal/application/media"
 	"api/media/internal/config"
 	"api/media/internal/domain/event"
 	"api/media/internal/domain/port"
@@ -79,7 +80,12 @@ func main() {
 		eventBus,
 		cfg.R2PublicURL,
 		cfg.MaxUploadBytes,
-	)
+	).WithUploadPolicy(media.UploadPolicy{
+		TrustedRoles:          cfg.TrustedUploadRoles,
+		AllowUntrustedPrivate: cfg.AllowUntrustedPrivateUploads,
+		UntrustedMaxObjects:   cfg.UntrustedQuotaObjects,
+		UntrustedMaxBytes:     cfg.UntrustedQuotaBytes,
+	})
 
 	// 5. Wire Primary HTTP Adapter
 	srv := &http.Server{

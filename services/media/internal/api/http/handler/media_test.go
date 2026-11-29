@@ -101,7 +101,10 @@ func (m *memoryStore) ListObjects(_ context.Context, prefix string, _ int32) ([]
 	return out, nil
 }
 
-func (m *memoryStore) PresignPutObject(_ context.Context, key, _ string, _ time.Duration) (string, error) {
+func (m *memoryStore) PresignPutObject(_ context.Context, key, _ string, contentLength int64, _ time.Duration) (string, error) {
+	if contentLength <= 0 {
+		return "", errors.New("content length required")
+	}
 	return "https://r2.example.com/presigned/" + key, nil
 }
 
@@ -163,6 +166,17 @@ func (m *memoryRepo) ListByUser(_ context.Context, userID string, _, _ int) ([]m
 	return out, len(out), nil
 }
 
+func (m *memoryRepo) UsageByUser(_ context.Context, userID string) (int, int64, error) {
+	objects, used := 0, int64(0)
+	for _, a := range m.assets {
+		if a.UserID == userID {
+			objects++
+			used += a.SizeBytes
+		}
+	}
+	return objects, used, nil
+}
+
 func (m *memoryRepo) Delete(_ context.Context, id string) error {
 	if _, ok := m.assets[id]; !ok {
 		return apperr.NotFound("asset not found")
@@ -212,8 +226,8 @@ func TestHTTPMediaLifecycleAndEventDrivenPurge(t *testing.T) {
 	factory := application.NewFactory(store, repo, signer, purger, bus, "https://cdn.mikeodnis.dev", 10<<20)
 	router := newTestRouter(factory)
 
-	user1 := uuid.NewString()
-	user2 := uuid.NewString()
+	user1 := uuid.NewString() // trusted uploader (admin)
+	user2 := uuid.NewString() // ordinary account
 
 	// Disallowed extension -> 400
 	var badBody bytes.Buffer
@@ -224,7 +238,7 @@ func TestHTTPMediaLifecycleAndEventDrivenPurge(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/media/upload", &badBody)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -240,7 +254,7 @@ func TestHTTPMediaLifecycleAndEventDrivenPurge(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/media/upload", &pubBody)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -274,7 +288,7 @@ func TestHTTPMediaLifecycleAndEventDrivenPurge(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/media/upload", &privBody)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -288,7 +302,7 @@ func TestHTTPMediaLifecycleAndEventDrivenPurge(t *testing.T) {
 
 	// Delete public asset -> triggers AssetDeletedEvent -> CloudflarePurgeSubscriber purges CDN URL!
 	req = httptest.NewRequest(http.MethodDelete, "/v1/media/assets/"+uploaded.ID, nil)
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
@@ -306,8 +320,8 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 	router := newTestRouter(factory)
 	user1 := uuid.NewString()
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp"}`))
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req := httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","size":12}`))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -316,11 +330,14 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 
 	var pre media.PresignOutput
 	_ = json.Unmarshal(rec.Body.Bytes(), &pre)
+	if pre.Size != 12 || pre.RequiredHeaders["Content-Length"] != "12" || pre.RequiredHeaders["Content-Type"] != "image/webp" {
+		t.Fatalf("expected size-bound presign response, got %+v", pre)
+	}
 	store.objects[pre.Key] = []byte("RIFF....WEBP")
 	store.types[pre.Key] = "image/webp"
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/media/assets/confirm", strings.NewReader(`{"key":"`+pre.Key+`","filename":"banner.webp"}`))
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -331,12 +348,72 @@ func TestHTTPPresignAndConfirm(t *testing.T) {
 	}
 
 	// Unknown JSON fields and trailing JSON smuggling must be rejected with 400
-	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","user_id":"other"}`))
-	req = req.WithContext(middleware.WithUser(req.Context(), user1, "user"))
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","size":12,"user_id":"other"}`))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for unknown JSON field, got %d", rec.Code)
+	}
+
+	// Presign without a declared size is refused
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp"}`))
+	req = req.WithContext(middleware.WithUser(req.Context(), user1, "admin"))
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for presign without size, got %d", rec.Code)
+	}
+}
+
+type bodyReadTracker struct{ read bool }
+
+func (b *bodyReadTracker) Read([]byte) (int, error) {
+	b.read = true
+	return 0, io.EOF
+}
+
+func TestHTTPUploadsRequireTrustedRole(t *testing.T) {
+	store := newMemoryStore()
+	factory := application.NewFactory(store, newMemoryRepo(), nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+	router := newTestRouter(factory)
+	user := uuid.NewString()
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("visibility", "private")
+	part, _ := mw.CreateFormFile("file", "avatar.png")
+	_, _ = part.Write([]byte("\x89PNG\r\n\x1a\nfake-png-content"))
+	_ = mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/v1/media/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req = req.WithContext(middleware.WithUser(req.Context(), user, "user"))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for upload by untrusted account, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// The refusal happens before the multipart body is read.
+	tracker := &bodyReadTracker{}
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/upload", tracker)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")
+	req = req.WithContext(middleware.WithUser(req.Context(), user, "user"))
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || tracker.read {
+		t.Fatalf("expected 403 without reading the body, got %d (body read: %v)", rec.Code, tracker.read)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/media/presign", strings.NewReader(`{"filename":"banner.webp","content_type":"image/webp","size":12}`))
+	req = req.WithContext(middleware.WithUser(req.Context(), user, "user"))
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for presign by untrusted account, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(store.objects) != 0 {
+		t.Fatalf("refused uploads must not reach storage")
 	}
 }
 

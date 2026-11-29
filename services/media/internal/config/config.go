@@ -24,20 +24,41 @@ type Config struct {
 	CORSOrigins        []string
 	MaxUploadBytes     int64
 	OtelEndpoint       string
+
+	// Upload policy: roles in TrustedUploadRoles may upload public and private assets without a quota.
+	// Everyone else is denied unless AllowUntrustedPrivateUploads is set, in which case they may store
+	// private assets only, up to UntrustedQuotaObjects objects and UntrustedQuotaBytes bytes.
+	TrustedUploadRoles           []string
+	AllowUntrustedPrivateUploads bool
+	UntrustedQuotaObjects        int
+	UntrustedQuotaBytes          int64
 }
 
 const (
-	defaultDevJWTSecret     = "development-jwt-secret-change-me-32chars!"
-	defaultDevSigningSecret = "development-signing-secret-change-me-32b!"
-	defaultMaxUploadBytes   = 100 * 1024 * 1024 // 100MB
+	defaultDevJWTSecret          = "development-jwt-secret-change-me-32chars!"
+	defaultDevSigningSecret      = "development-signing-secret-change-me-32b!"
+	defaultMaxUploadBytes        = 100 * 1024 * 1024 // 100MB
+	defaultTrustedUploadRole     = "admin"
+	defaultUntrustedQuotaObjects = 50
+	defaultUntrustedQuotaBytes   = 100 * 1024 * 1024 // 100MB
+
+	// EnvProduction is assumed when GO_ENV is unset, so a missing variable never enables dev defaults.
+	EnvProduction  = "production"
+	EnvDevelopment = "development"
+	EnvTest        = "test"
 )
 
+// IsDevEnv reports whether env explicitly opts into local-development defaults (dev secrets, localhost CORS).
+func IsDevEnv(env string) bool {
+	return env == EnvDevelopment || env == EnvTest
+}
+
 func Load() *Config {
-	env := getEnv("GO_ENV", "development")
+	env := strings.ToLower(strings.TrimSpace(getEnv("GO_ENV", EnvProduction)))
 
 	jwtDefault := ""
 	signingDefault := ""
-	if env != "production" {
+	if IsDevEnv(env) {
 		jwtDefault = defaultDevJWTSecret
 		signingDefault = defaultDevSigningSecret
 	}
@@ -48,12 +69,7 @@ func Load() *Config {
 		r2Endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
 	}
 
-	maxUpload := int64(defaultMaxUploadBytes)
-	if raw := os.Getenv("MAX_UPLOAD_BYTES"); raw != "" {
-		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
-			maxUpload = parsed
-		}
-	}
+	maxUpload := getPositiveInt64("MAX_UPLOAD_BYTES", defaultMaxUploadBytes)
 
 	origins := parseOrigins(os.Getenv("CORS_ORIGINS"), env)
 
@@ -74,6 +90,11 @@ func Load() *Config {
 		CORSOrigins:        origins,
 		MaxUploadBytes:     maxUpload,
 		OtelEndpoint:       getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+
+		TrustedUploadRoles:           parseRoles(os.Getenv("MEDIA_TRUSTED_ROLES")),
+		AllowUntrustedPrivateUploads: getBool("MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS"),
+		UntrustedQuotaObjects:        int(getPositiveInt64("MEDIA_UNTRUSTED_QUOTA_OBJECTS", defaultUntrustedQuotaObjects)),
+		UntrustedQuotaBytes:          getPositiveInt64("MEDIA_UNTRUSTED_QUOTA_BYTES", defaultUntrustedQuotaBytes),
 	}
 }
 
@@ -81,19 +102,22 @@ func (c *Config) Validate() error {
 	if c.MaxUploadBytes <= 0 {
 		return fmt.Errorf("MAX_UPLOAD_BYTES must be positive")
 	}
-	if c.Env == "production" {
-		if len(c.JWTSecret) < 32 || c.JWTSecret == defaultDevJWTSecret {
-			return fmt.Errorf("JWT_SECRET must be a non-default secret of at least 32 bytes in production")
-		}
-		if len(c.SigningSecret) < 32 || c.SigningSecret == defaultDevSigningSecret {
-			return fmt.Errorf("SIGNING_SECRET must be a non-default secret of at least 32 bytes in production")
-		}
-		if c.JWTSecret == c.SigningSecret {
-			return fmt.Errorf("JWT_SECRET and SIGNING_SECRET must be distinct in production")
-		}
-		if c.R2Bucket == "" || c.R2Endpoint == "" || c.R2AccessKeyID == "" || c.R2SecretAccessKey == "" {
-			return fmt.Errorf("CLOUDFLARE_R2_BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY are required in production")
-		}
+	if IsDevEnv(c.Env) {
+		return nil
+	}
+	// Every environment other than an explicit GO_ENV=development|test (including an unset or
+	// misspelled GO_ENV) must supply real secrets and storage credentials.
+	if len(c.JWTSecret) < 32 || c.JWTSecret == defaultDevJWTSecret {
+		return fmt.Errorf("JWT_SECRET must be a non-default secret of at least 32 bytes unless GO_ENV is development or test")
+	}
+	if len(c.SigningSecret) < 32 || c.SigningSecret == defaultDevSigningSecret {
+		return fmt.Errorf("SIGNING_SECRET must be a non-default secret of at least 32 bytes unless GO_ENV is development or test")
+	}
+	if c.JWTSecret == c.SigningSecret {
+		return fmt.Errorf("JWT_SECRET and SIGNING_SECRET must be distinct unless GO_ENV is development or test")
+	}
+	if c.R2Bucket == "" || c.R2Endpoint == "" || c.R2AccessKeyID == "" || c.R2SecretAccessKey == "" {
+		return fmt.Errorf("CLOUDFLARE_R2_BUCKET, ENDPOINT, ACCESS_KEY_ID, and SECRET_ACCESS_KEY are required unless GO_ENV is development or test")
 	}
 	return nil
 }
@@ -120,10 +144,39 @@ func parseOrigins(raw, env string) []string {
 		"https://news.mikeodnis.dev",
 		"https://links.mikeodnis.dev",
 	}
-	if env != "production" {
+	if IsDevEnv(env) {
 		origins = append(origins, "http://localhost:3000", "http://localhost:8080", "http://localhost")
 	}
 	return origins
+}
+
+// parseRoles reads a comma-separated role allowlist. An empty or blank list falls back to the
+// default so the admin role keeps working when the variable is unset or cleared by mistake.
+func parseRoles(raw string) []string {
+	out := make([]string, 0, 4)
+	for _, p := range strings.Split(raw, ",") {
+		if role := strings.ToLower(strings.TrimSpace(p)); role != "" {
+			out = append(out, role)
+		}
+	}
+	if len(out) == 0 {
+		return []string{defaultTrustedUploadRole}
+	}
+	return out
+}
+
+func getPositiveInt64(key string, defaultValue int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func getBool(key string) bool {
+	parsed, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(key)))
+	return err == nil && parsed
 }
 
 func getEnv(key, defaultValue string) string {

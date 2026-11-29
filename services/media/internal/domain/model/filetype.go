@@ -81,7 +81,7 @@ var extToCanonicalTextMIME = map[string]string{
 
 var (
 	svgOpeningRe    = regexp.MustCompile(`(?is)^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!DOCTYPE\s+svg[^>]*>\s*)?(?:<!--.*?-->\s*)*<svg\b`)
-	svgActiveRe     = regexp.MustCompile(`(?i)<\s*(?:script|foreignobject|iframe|object|embed|applet|meta|animate|animatemotion|animatetransform|set|handler)\b|<!\s*entity\b|<!\s*doctype\s+[^>]+\[|\bon[a-z]{2,32}\s*=|(?:javascript|vbscript)\s*:|data\s*:\s*(?:text/html|image/svg\+xml)|<\s*use\b[^>]*\b(?:xlink:)?href\s*=\s*["']?\s*(?:https?:|//|data:)|@import\b|expression\s*\(`)
+	svgActiveRe     = buildSVGActiveRe()
 	htmlPrefixRe    = regexp.MustCompile(`(?i)^\s*(?:<!doctype\s+html|<html\b|<script\b|<iframe\b|<\?php\b)`)
 	pdfNameHexRe    = regexp.MustCompile(`#([0-9a-fA-F]{2})`)
 	pdfStreamRe     = regexp.MustCompile(`(?s)\bstream\r?\n.*?\bendstream\b`)
@@ -106,6 +106,42 @@ var (
 		[]byte("3gp4"), []byte("3gp5"), []byte("3g2a"), []byte("MSNV"),
 	}
 )
+
+// svgNamePrefix matches an optional XML namespace prefix ("svg:", "x:") so prefixed elements and
+// attributes such as <x:script> cannot slip past the element and attribute checks.
+const svgNamePrefix = `(?:[^\s<>/:="'!?]+:)?`
+
+// looseURLToken matches word with ASCII control characters (tab, LF, CR, ...) allowed between its
+// characters. Browsers strip tab and newline from URLs before parsing the scheme, so "java\tscript:"
+// still runs; spaces are not stripped and stay significant.
+func looseURLToken(word string) string {
+	var b strings.Builder
+	for i, r := range word {
+		if i > 0 {
+			b.WriteString(`[\x00-\x1f]*`)
+		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
+	}
+	return b.String()
+}
+
+func buildSVGActiveRe() *regexp.Regexp {
+	gap := `[\x00-\x20]*`
+	scheme := func(word string) string { return looseURLToken(word) + gap + `:` }
+	patterns := []string{
+		`<\s*` + svgNamePrefix + `(?:script|foreignobject|iframe|object|embed|applet|meta|animate|animatemotion|animatetransform|set|handler)\b`,
+		`<!\s*entity\b`,
+		`<!\s*doctype\s+[^>]+\[`,
+		`\bon[a-z]{2,32}\s*=`,
+		`(?:` + scheme("javascript") + `|` + scheme("vbscript") + `)`,
+		scheme("data") + gap + `(?:` + looseURLToken("text/html") + `|` + looseURLToken("image/svg+xml") + `)`,
+		`<\s*` + svgNamePrefix + `use\b[^>]*\b` + svgNamePrefix + `href\s*=\s*["']?` + gap +
+			`(?:` + scheme("http") + `|` + scheme("https") + `|` + looseURLToken("//") + `|` + scheme("data") + `)`,
+		`@import\b`,
+		`expression\s*\(`,
+	}
+	return regexp.MustCompile(`(?i)` + strings.Join(patterns, `|`))
+}
 
 // DetectFileSignature identifies a file type strictly from its leading bytes.
 func DetectFileSignature(head []byte) (FileType, bool) {
@@ -285,6 +321,10 @@ func ValidatePDFContent(data []byte) error {
 func ValidateZIPContent(data []byte) error {
 	if int64(len(data)) > MaxZIPBytes {
 		return apperr.TooLarge("ZIP archive exceeds maximum inspectable size (32 MiB)")
+	}
+	// Bound the central directory before archive/zip materializes it.
+	if err := preflightZIPDirectory(data); err != nil {
+		return err
 	}
 	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {

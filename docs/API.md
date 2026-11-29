@@ -91,6 +91,7 @@ visibility: public | private
 
 - Enforces 100 MiB max size (2 MiB for SVG), magic-byte MIME verification (513 B sniff sentinel with strict UTF-8 & text/SVG validation), and SVG active-content sanitization/rejection.
 - Public assets are stored at `assets/<user_id>/<hash><ext>`; private assets are stored at `private/<user_id>/<hash><ext>`.
+- Uploads (direct, presign, and confirm) are limited to roles listed in `MEDIA_TRUSTED_ROLES` (default `admin`); other accounts get `403`. With `MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS=true`, other accounts may upload `private` assets only, within a per-account quota (`MEDIA_UNTRUSTED_QUOTA_OBJECTS`, `MEDIA_UNTRUSTED_QUOTA_BYTES`).
 
 **Response (`201 Created`):**
 ```json
@@ -119,17 +120,20 @@ visibility: public | private
    {
      "filename": "photo.jpg",
      "content_type": "image/jpeg",
-     "visibility": "public"
+     "visibility": "public",
+     "size": 1024000
    }
    ```
-   Returns `{ upload_url, key, expires_at, required_headers }` where `key` is `staging/<user_id>/...`.
+   `size` is required: it is the exact byte length of the file and is signed into the URL (capped at the max upload size, 2 MiB for SVG, 32 MiB for ZIP).
+   Returns `{ upload_url, key, size, expires_at, required_headers }` where `key` is `staging/<user_id>/...` and `required_headers` holds the signed `Content-Type` and `Content-Length`.
 
-2. **Upload directly to R2:**
+2. **Upload directly to R2** (a body of any other length fails signature verification):
    ```bash
    curl -X PUT "$UPLOAD_URL" \
      --upload-file photo.jpg \
      -H "Content-Type: image/jpeg"
    ```
+   Staging objects that are never confirmed are expected to be removed by a bucket lifecycle rule on the `staging/` prefix.
 
 3. **Confirm & promote to live prefix:**
    ```http
@@ -270,14 +274,15 @@ const presignRes = await fetch('https://api.mikeodnis.dev/v1/media/presign', {
     filename: 'photo.jpg',
     content_type: 'image/jpeg',
     visibility: 'public',
+    size: fileBlob.size, // signed into the URL; the PUT body must be exactly this long
   }),
 });
-const { upload_url, key } = await presignRes.json();
+const { upload_url, key, required_headers } = await presignRes.json();
 
-// 2. Upload bytes directly to R2 staging/*
+// 2. Upload bytes directly to R2 staging/* (the browser sets Content-Length from the body)
 await fetch(upload_url, {
   method: 'PUT',
-  headers: { 'Content-Type': 'image/jpeg' },
+  headers: { 'Content-Type': required_headers['Content-Type'] },
   body: fileBlob,
 });
 

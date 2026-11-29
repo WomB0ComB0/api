@@ -22,6 +22,7 @@ type UploadUseCase struct {
 	bus            event.EventBus
 	cdnBaseURL     string
 	maxUploadBytes int64
+	policy         UploadPolicy
 }
 
 func NewUploadUseCase(
@@ -31,6 +32,7 @@ func NewUploadUseCase(
 	bus event.EventBus,
 	cdnBaseURL string,
 	maxUploadBytes int64,
+	policy UploadPolicy,
 ) *UploadUseCase {
 	if maxUploadBytes <= 0 {
 		maxUploadBytes = 100 << 20
@@ -45,6 +47,7 @@ func NewUploadUseCase(
 		bus:            bus,
 		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
 		maxUploadBytes: maxUploadBytes,
+		policy:         policy.Normalized(),
 	}
 }
 
@@ -62,6 +65,9 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 	}
 	visibility, err := model.ParseVisibility(in.Visibility)
 	if err != nil {
+		return nil, err
+	}
+	if err := uc.policy.authorize(in.Actor, visibility); err != nil {
 		return nil, err
 	}
 
@@ -157,6 +163,10 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		if _, err := in.File.Seek(0, io.SeekStart); err != nil {
 			return nil, apperr.System("failed to rewind uploaded file", err)
 		}
+	}
+
+	if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, totalSize); err != nil {
+		return nil, err
 	}
 
 	hashHex := hex.EncodeToString(hash.Sum(nil))
