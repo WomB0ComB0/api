@@ -11,6 +11,25 @@ export type UserRole = 'user' | 'admin';
  */
 export type HasuraRole = 'user';
 
+/** The one algorithm core signs access tokens with, and the only one it accepts when verifying them. */
+export const ACCESS_TOKEN_ALGORITHM = 'HS256';
+
+/**
+ * `iss` signed into every access token core issues.
+ *
+ * Core does not require `iss` or `aud` yet: tokens issued before these claims were added carry
+ * neither, and media and Hasura don't check them. Once every live token carries both, all three
+ * services can require them together.
+ */
+export const ACCESS_TOKEN_ISSUER = 'https://api.mikeodnis.dev';
+
+/** `aud` signed into every access token: the services that accept core's access tokens. */
+export const ACCESS_TOKEN_AUDIENCE: readonly string[] = Object.freeze([
+  'https://api.mikeodnis.dev/v1/core',
+  'https://api.mikeodnis.dev/v1/media',
+  'https://api.mikeodnis.dev/v1/links',
+]);
+
 export type AccessTokenPayload = {
   sub: string;
   email: string;

@@ -3,7 +3,14 @@ import { jwt } from '@elysiajs/jwt';
 import { Elysia, status } from 'elysia';
 import type { AppConfig } from '../config.js';
 import type { Database } from '../db.js';
-import { sha256Hex, type AccessTokenPayload, type UserRole } from '../auth/tokens.js';
+import {
+  ACCESS_TOKEN_ALGORITHM,
+  ACCESS_TOKEN_AUDIENCE,
+  ACCESS_TOKEN_ISSUER,
+  sha256Hex,
+  type AccessTokenPayload,
+  type UserRole,
+} from '../auth/tokens.js';
 
 export interface AuthUser {
   id: string;
@@ -24,12 +31,23 @@ interface ApiKeyLookupRow extends Record<string, unknown> {
   revoked_at: string | Date | null;
 }
 
+/**
+ * Passed to jose's jwtVerify through @elysiajs/jwt. Without `algorithms`, jose accepts any HMAC
+ * algorithm (HS256, HS384 or HS512) for a raw secret, whatever `alg` core signs with.
+ * `issuer` and `audience` are left out on purpose: see ACCESS_TOKEN_ISSUER.
+ */
+const ACCESS_TOKEN_VERIFY_OPTIONS = Object.freeze({
+  algorithms: [ACCESS_TOKEN_ALGORITHM],
+});
+
 export function createJwtPlugin(config: AppConfig) {
   return jwt({
     name: 'jwt',
     secret: config.jwtSecret,
-    alg: 'HS256',
+    alg: ACCESS_TOKEN_ALGORITHM,
     exp: config.jwtAccessTtl,
+    iss: ACCESS_TOKEN_ISSUER,
+    aud: [...ACCESS_TOKEN_AUDIENCE],
   });
 }
 
@@ -90,7 +108,7 @@ export function createAuthMacro(db: Database, config: AppConfig) {
           return status(401, { error: 'Unauthorized' });
         }
 
-        const payload = (await jwtHelper.verify(bearerToken)) as
+        const payload = (await jwtHelper.verify(bearerToken, ACCESS_TOKEN_VERIFY_OPTIONS)) as
           | (Partial<AccessTokenPayload> & { exp?: unknown })
           | false;
         if (

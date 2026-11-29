@@ -12,7 +12,7 @@
 
 | Shared Primitive | Owner | Consumers | Contract |
 | :--- | :--- | :--- | :--- |
-| `JWT_SECRET` (HS256, ≥32B) | `core-service` issues | `core-service`, `media-service`, `hasura` | Mandatory `exp` claim; includes `sub`, `email`, `role`, and `https://hasura.io/jwt/claims` |
+| `JWT_SECRET` (HS256, ≥32B) | `core-service` issues | `core-service`, `media-service`, `hasura` | HS256 only; mandatory `exp` claim; includes `sub`, `email`, `role`, `iss`, `aud` (signed, not yet required), and `https://hasura.io/jwt/claims` |
 | `SIGNING_SECRET` (≥32B) | `media-service` signs | `cdn-worker` verifies | `HMAC-SHA256("<path>:<unix_exp>")` as unpadded Base64URL, constant-time verified |
 | `GATEWAY_PROXY_SECRET` (32B) | `gateway` (Caddy) injects | `cdn-worker` verifies | Constant-time matched via `X-Gateway-Proxy-Secret` so `X-Gateway-Client-IP` gives per-visitor CDN rate limiting behind Railway |
 | Public R2 Prefix | `media-service` writes | `cdn-worker` serves | `assets/<user_id>/<hash><ext>` → `https://cdn.mikeodnis.dev/assets/...` (`immutable`, 1y TTL; SVGs sandboxed with strict CSP) |

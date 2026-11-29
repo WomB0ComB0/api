@@ -15,12 +15,20 @@ Authorization: Bearer <access_token>
 - Access tokens expire in **15 minutes** (`exp` claim is mandatory across all services).
 - Refresh tokens rotate atomically (single-use CTE) via `POST /v1/core/auth/refresh` (30-day TTL, `maxLength: 256`) and can be revoked via `POST /v1/core/auth/logout`.
 - Tokens include Hasura claims (`https://hasura.io/jwt/claims`) so the same JWT works across Core, Media, and Links GraphQL.
+- Core and Media verify with **HS256 only**; a token signed with HS384 or HS512, even with the right secret, is rejected.
+- New tokens carry `iss` and `aud`. No service requires them yet, so tokens issued before they were added keep working until they expire.
 
 ```json
 {
   "sub": "user-uuid",
   "email": "user@example.com",
   "role": "user",
+  "iss": "https://api.mikeodnis.dev",
+  "aud": [
+    "https://api.mikeodnis.dev/v1/core",
+    "https://api.mikeodnis.dev/v1/media",
+    "https://api.mikeodnis.dev/v1/links"
+  ],
   "https://hasura.io/jwt/claims": {
     "x-hasura-user-id": "user-uuid",
     "x-hasura-default-role": "user",
