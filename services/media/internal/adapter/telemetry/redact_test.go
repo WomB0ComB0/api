@@ -49,7 +49,7 @@ func TestMaskCredentials(t *testing.T) {
 		{"api key glued to a word", "key_mk_live_glued_key_secret_0000", "key_[REDACTED]"},
 		{"bearer glued to a word", "auth_Bearer glued-bearer-secret", "auth_Bearer [REDACTED]"},
 		{"bearer at start, lower case", "bearer lower-case-secret", "bearer [REDACTED]"},
-		{"basic credentials", "Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic [REDACTED]"},
+		{"basic credentials", "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("user:password")), "Authorization: Basic [REDACTED]"},
 		{"bearer inside a word is not a scheme", "xBearer not-a-credential", "xBearer not-a-credential"},
 		{"credential glued to padding", "Basic dXNlcjpwYXNz=Bearer padding-glued-secret", "Basic [REDACTED]Bearer [REDACTED]"},
 		{"credential glued to double padding", "Bearer a==Bearer double-padding-secret", "Bearer [REDACTED]Bearer [REDACTED]"},
