@@ -26,6 +26,8 @@ const (
 	zipDirHeaderNameAt    = 28
 	zipDirHeaderExtraAt   = 30
 	zipDirHeaderCommentAt = 32
+	zip64LocatorDiskAt    = 4  // disk holding the zip64 end record; archive/zip requires 0
+	zip64LocatorDisksAt   = 16 // total number of disks; archive/zip requires 1
 )
 
 // zipDirRecord holds the central-directory fields of an (optionally zip64) end record.
@@ -117,11 +119,16 @@ func findZIPEOCD(data []byte) int {
 	return -1
 }
 
-// readZIP64Record reads the zip64 end record named by a locator directly before the EOCD.
+// readZIP64Record reads the zip64 end record named by a locator directly before the EOCD. It
+// accepts only locators archive/zip accepts (single-disk: disk 0 of 1 disk); archive/zip ignores
+// any other locator and keeps the 32-bit values, so the caller must check those instead.
 func readZIP64Record(data []byte, eocd int) (zipDirRecord, bool) {
 	le := binary.LittleEndian
 	loc := eocd - zip64LocatorLen
 	if loc < 0 || le.Uint32(data[loc:]) != zip64LocatorSig {
+		return zipDirRecord{}, false
+	}
+	if le.Uint32(data[loc+zip64LocatorDiskAt:]) != 0 || le.Uint32(data[loc+zip64LocatorDisksAt:]) != 1 {
 		return zipDirRecord{}, false
 	}
 	at := le.Uint64(data[loc+8:])

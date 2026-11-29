@@ -152,6 +152,66 @@ func TestZIPPreflightRejectsOversizedDirectories(t *testing.T) {
 	expectZIPRejected(t, "zip64 directory size", withZip64(t, small, 0, maxZIPCentralDirectoryBytes+1), "central directory exceeds")
 }
 
+// withIgnoredZip64Locator re-terminates z with a benign zip64 end record behind a locator that
+// archive/zip ignores (locatorField set to value), and a 32-bit end record that declares
+// entries32 entries and a zip64 size marker while pointing at the real central directory.
+func withIgnoredZip64Locator(t *testing.T, z []byte, locatorField int, value uint32, entries32 uint16) []byte {
+	t.Helper()
+	le := binary.LittleEndian
+	eocd := mustEOCD(t, z)
+	dirOffset := le.Uint32(z[eocd+16:])
+
+	rec := make([]byte, zip64EOCDLen)
+	le.PutUint32(rec[0:], zip64EOCDSignature)
+	le.PutUint64(rec[48:], uint64(eocd)) // empty directory at the record itself
+
+	loc := make([]byte, zip64LocatorLen)
+	le.PutUint32(loc[0:], zip64LocatorSig)
+	le.PutUint64(loc[8:], uint64(eocd))
+	le.PutUint32(loc[zip64LocatorDisksAt:], 1)
+	le.PutUint32(loc[locatorField:], value)
+
+	end := make([]byte, zipEOCDLen)
+	le.PutUint32(end[0:], zipEOCDSignature)
+	le.PutUint16(end[8:], entries32)
+	le.PutUint16(end[10:], entries32)
+	le.PutUint32(end[12:], zipMarkerRecords16)
+	le.PutUint32(end[16:], dirOffset)
+
+	out := clone(z[:eocd])
+	out = append(out, rec...)
+	out = append(out, loc...)
+	return append(out, end...)
+}
+
+func TestZIPPreflightFollowsIgnoredZip64Locator(t *testing.T) {
+	const n = 5000
+	big := buildZIP(t, n, "")
+	for _, tc := range []struct {
+		name  string
+		field int
+		value uint32
+	}{
+		{"locator on another disk", zip64LocatorDiskAt, 1},
+		{"multi-disk locator", zip64LocatorDisksAt, 2},
+	} {
+		// archive/zip ignores this locator, falls back to the 32-bit record and reads every header.
+		declared := withIgnoredZip64Locator(t, big, tc.field, tc.value, n)
+		r, err := zip.NewReader(bytes.NewReader(declared), int64(len(declared)))
+		if err != nil || len(r.File) != n {
+			t.Fatalf("%s: fixture should expand to %d entries in archive/zip, got err=%v", tc.name, n, err)
+		}
+		if err := preflightZIPDirectory(declared); !apperr.IsType(err, apperr.TypeValidation) || !strings.Contains(err.Error(), "maximum entry count") {
+			t.Fatalf("%s: expected preflight to reject the 32-bit record archive/zip uses, got %v", tc.name, err)
+		}
+		// With the 32-bit count understated, the header walk from its offset must still catch it.
+		understated := withIgnoredZip64Locator(t, big, tc.field, tc.value, 1)
+		if err := preflightZIPDirectory(understated); !apperr.IsType(err, apperr.TypeValidation) || !strings.Contains(err.Error(), "maximum entry count") {
+			t.Fatalf("%s (understated count): expected preflight rejection, got %v", tc.name, err)
+		}
+	}
+}
+
 func TestZIPPreflightRejectsMalformedEndRecords(t *testing.T) {
 	le := binary.LittleEndian
 	for name, z := range map[string][]byte{
