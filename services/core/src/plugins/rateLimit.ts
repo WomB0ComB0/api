@@ -270,24 +270,56 @@ const EXEMPT_PATHS = new Set([
   '/v1/core/docs',
 ]);
 
+/** Public auth endpoints that always get the strict, IP-keyed `auth` policy. */
+const AUTH_POLICY_PATHS: ReadonlySet<string> = new Set([
+  '/v1/core/auth/login',
+  '/v1/core/auth/register',
+  '/v1/core/auth/refresh',
+  '/v1/core/auth/logout',
+]);
+
+const UNRESERVED_CHAR = /^[A-Za-z0-9\-._~]$/;
+
+/**
+ * Canonical form of a request path for policy matching: percent-encoded unreserved characters are
+ * decoded, repeated slashes collapsed and trailing slashes removed. This accepts more spellings than
+ * the router dispatches, which is harmless because policies are only evaluated for routed requests.
+ */
+export function normalizePolicyPath(pathname: string): string {
+  const decoded = pathname.replace(/%([0-9A-Fa-f]{2})/g, (escape, hex: string) => {
+    const char = String.fromCharCode(Number.parseInt(hex, 16));
+    return UNRESERVED_CHAR.test(char) ? char : escape;
+  });
+  const collapsed = decoded.replace(/\/{2,}/g, '/');
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+}
+
+function isAuthPolicyPath(path: string | undefined): boolean {
+  return typeof path === 'string' && path.length > 0 && AUTH_POLICY_PATHS.has(normalizePolicyPath(path));
+}
+
+/**
+ * Pick the rate-limit policy for a request.
+ *
+ * `matchedRoute` is the route the router dispatched the request to (Elysia's `route`). The public
+ * auth endpoints are recognised by that route or by the normalized request path, so every spelling
+ * the router sends to an auth handler (a trailing slash, for example) gets the `auth` policy. The
+ * exempt and API-key checks use the matched route when there is one, so they also follow the
+ * handler the request reaches; without it they fall back to the request path.
+ */
 export function classifyCorePolicy(
   method: string,
   pathname: string,
-  options: Pick<RateLimitOptions, 'max' | 'windowMs' | 'authMax' | 'writeMax'>
+  options: Pick<RateLimitOptions, 'max' | 'windowMs' | 'authMax' | 'writeMax'>,
+  matchedRoute?: string
 ): CoreRateLimitPolicy | null {
   const upper = method.toUpperCase();
   if (upper === 'OPTIONS') return null;
-  if (EXEMPT_PATHS.has(pathname) || pathname.startsWith('/v1/core/docs/')) return null;
 
   const authMax = options.authMax ?? 10;
   const writeMax = options.writeMax ?? 30;
 
-  if (
-    pathname === '/v1/core/auth/login' ||
-    pathname === '/v1/core/auth/register' ||
-    pathname === '/v1/core/auth/refresh' ||
-    pathname === '/v1/core/auth/logout'
-  ) {
+  if (isAuthPolicyPath(matchedRoute) || isAuthPolicyPath(pathname)) {
     return {
       name: 'auth',
       limit: authMax,
@@ -296,7 +328,10 @@ export function classifyCorePolicy(
     };
   }
 
-  if (pathname.startsWith('/v1/core/auth/api-keys')) {
+  const routePath = matchedRoute || pathname;
+  if (EXEMPT_PATHS.has(routePath) || routePath.startsWith('/v1/core/docs/')) return null;
+
+  if (routePath.startsWith('/v1/core/auth/api-keys')) {
     const keyMax = Math.max(10, Math.min(20, writeMax));
     return {
       name: 'auth-keys',
@@ -565,11 +600,11 @@ export function createRateLimitPlugin(options: RateLimitOptions) {
     return { allowed, limit, remaining, resetAtMs, usedFallback, storeError, storeTimeout, circuitOpened };
   }
 
-  return new Elysia({ name: 'rate-limit' }).onBeforeHandle({ as: 'global' }, async ({ request, set }) => {
+  return new Elysia({ name: 'rate-limit' }).onBeforeHandle({ as: 'global' }, async ({ request, route, set }) => {
     if (options.enabled === false) return undefined;
 
     const pathname = new URL(request.url).pathname;
-    const policy = classifyCorePolicy(request.method, pathname, options);
+    const policy = classifyCorePolicy(request.method, pathname, options, route);
     if (!policy) return undefined;
 
     const nowMs = nowFn();

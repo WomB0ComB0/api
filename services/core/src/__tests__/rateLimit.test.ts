@@ -1,11 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { Elysia } from 'elysia';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import type { Database } from '../db.js';
 import {
   classifyCorePolicy,
+  type CoreRateLimitPolicyName,
   createRateLimitPlugin,
   type DistributedStore,
   extractTrustedClientIp,
+  normalizePolicyPath,
   RateLimitMetricsTracker,
   resolveRateLimitIdentity,
 } from '../plugins/rateLimit.js';
@@ -240,5 +245,255 @@ describe('Core Distributed Rate Limiter Plugin', () => {
       })
     );
     expect(blocked.status).toBe(429);
+  });
+});
+
+describe('Auth rate-limit policy for every spelling the router dispatches to an auth handler', () => {
+  const secret = 'test-secret-with-at-least-thirty-two-bytes!';
+  const opts = { max: 100, windowMs: 60_000, authMax: 10, writeMax: 30 };
+  const policyOf = async (res: Response) => ((await res.json()) as { policy: string }).policy;
+
+  function createLoginApp() {
+    return new Elysia()
+      .use(
+        createRateLimitPlugin({
+          max: 100,
+          authMax: 2,
+          writeMax: 50,
+          windowMs: 60_000,
+          jwtSecret: secret,
+          now: () => 300_000,
+        })
+      )
+      .post('/v1/core/auth/login', () => ({ ok: true }));
+  }
+
+  test('normalizes request paths for policy matching', () => {
+    expect(normalizePolicyPath('/v1/core/auth/login/')).toBe('/v1/core/auth/login');
+    expect(normalizePolicyPath('/v1/core/auth/login///')).toBe('/v1/core/auth/login');
+    expect(normalizePolicyPath('//v1//core///auth/login')).toBe('/v1/core/auth/login');
+    expect(normalizePolicyPath('/v1/core/auth/%6Cogin')).toBe('/v1/core/auth/login');
+    expect(normalizePolicyPath('/v1/core/auth/login%2F')).toBe('/v1/core/auth/login%2F');
+    expect(normalizePolicyPath('/')).toBe('/');
+    expect(normalizePolicyPath('//')).toBe('/');
+  });
+
+  test('classifies every spelling of the public auth endpoints as auth', () => {
+    for (const path of [
+      '/v1/core/auth/login/',
+      '/v1/core/auth/register//',
+      '/v1/core//auth/refresh',
+      '//v1/core/auth/logout/',
+      '/v1/core/auth/%6Cogin',
+    ]) {
+      expect(classifyCorePolicy('POST', path, opts)?.name).toBe('auth');
+    }
+    // The matched route decides even when the request path does not look like an auth path.
+    expect(classifyCorePolicy('POST', '/xy/v1/core/auth/login', opts, '/v1/core/auth/login')?.name).toBe('auth');
+    // Paths that only start with an auth path belong to other routes.
+    expect(classifyCorePolicy('POST', '/v1/core/auth/login-history', opts)?.name).toBe('write');
+    expect(classifyCorePolicy('POST', '/v1/core/auth/login/extra', opts)?.name).toBe('write');
+    expect(classifyCorePolicy('OPTIONS', '/v1/core/auth/login/', opts, '/v1/core/auth/login')).toBeNull();
+  });
+
+  test('ordinary routes keep their existing policy', () => {
+    const cases: Array<[method: string, path: string, route: string, expected: CoreRateLimitPolicyName | null]> = [
+      ['GET', '/v1/core/health', '/v1/core/health', null],
+      ['GET', '/v1/core/health/ready', '/v1/core/health/ready', null],
+      ['GET', '/v1/core/openapi.json', '/v1/core/openapi.json', null],
+      ['GET', '/v1/core/docs', '/v1/core/docs', null],
+      ['POST', '/v1/core/auth/api-keys', '/v1/core/auth/api-keys', 'auth-keys'],
+      ['DELETE', '/v1/core/auth/api-keys/0b7c', '/v1/core/auth/api-keys/:id', 'auth-keys'],
+      ['GET', '/v1/core/auth/me', '/v1/core/auth/me', 'read'],
+      ['GET', '/v1/core/users', '/v1/core/users', 'read'],
+      ['PATCH', '/v1/core/users/123', '/v1/core/users/:id', 'write'],
+      ['DELETE', '/v1/core/users/123/', '/v1/core/users/:id', 'write'],
+    ];
+    for (const [method, path, route, expected] of cases) {
+      expect(classifyCorePolicy(method, path, opts, route)?.name ?? null).toBe(expected);
+      expect(classifyCorePolicy(method, path, opts)?.name ?? null).toBe(expected);
+    }
+  });
+
+  test('exempt and API-key checks follow the matched route when the request path is spelled differently', () => {
+    const cases: Array<[method: string, path: string, route: string, expected: CoreRateLimitPolicyName | null]> = [
+      ['GET', '/v1/core/health/', '/v1/core/health', null],
+      ['GET', '/xy/v1/core/health/ready', '/v1/core/health/ready', null],
+      ['POST', '/xy/v1/core/auth/api-keys', '/v1/core/auth/api-keys', 'auth-keys'],
+      ['GET', '/v1/core/auth/api-keys/', '/v1/core/auth/api-keys', 'auth-keys'],
+      ['DELETE', '/xy/v1/core/auth/api-keys/0b7c', '/v1/core/auth/api-keys/:id', 'auth-keys'],
+    ];
+    for (const [method, path, route, expected] of cases) {
+      expect(classifyCorePolicy(method, path, opts, route)?.name ?? null).toBe(expected);
+    }
+    // Without a matched route the request path is used, as before.
+    expect(classifyCorePolicy('GET', '/v1/core/health/', opts)?.name).toBe('read');
+    expect(classifyCorePolicy('POST', '/xy/v1/core/auth/api-keys', opts)?.name).toBe('write');
+  });
+
+  // Elysia 1.4 routes each of these URLs to the login handler (the last two because its request-path
+  // extraction expects a host name of at least four characters).
+  const routedSpellings: Array<[label: string, url: string]> = [
+    ['trailing slash', 'http://localhost/v1/core/auth/login/'],
+    ['duplicate slash', 'http://abc//v1/core/auth/login'],
+    ['short extra leading segment', 'http://a/xy/v1/core/auth/login'],
+  ];
+  for (const [label, url] of routedSpellings) {
+    for (const withJwt of [false, true]) {
+      test(`${label}: login is limited per client IP ${withJwt ? 'with' : 'without'} a valid Bearer JWT`, async () => {
+        const app = createLoginApp();
+        const send = (attempt: number) =>
+          app.handle(
+            new Request(url, {
+              method: 'POST',
+              headers: {
+                'x-forwarded-for': '198.51.100.20, 100.64.0.10',
+                // A different valid user token on every attempt must not open a new bucket.
+                ...(withJwt ? { authorization: `Bearer ${makeHs256Jwt(secret, `user-${attempt}`)}` } : {}),
+              },
+            })
+          );
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const res = await send(attempt);
+          expect(res.status).toBe(200);
+          expect(res.headers.get('ratelimit-limit')).toBe('2');
+        }
+        const blocked = await send(2);
+        expect(blocked.status).toBe(429);
+        expect(await policyOf(blocked)).toBe('auth');
+      });
+    }
+  }
+
+  test('other routes reached through an unusual spelling get the policy of the route they reach', async () => {
+    const app = new Elysia()
+      .use(
+        createRateLimitPlugin({
+          max: 100,
+          authMax: 2,
+          writeMax: 50,
+          windowMs: 60_000,
+          jwtSecret: secret,
+          now: () => 300_000,
+        })
+      )
+      .get('/v1/core/health', () => ({ ok: true }))
+      .post('/v1/core/auth/api-keys', () => ({ ok: true }));
+    const headers = { authorization: `Bearer ${makeHs256Jwt(secret, 'user-k')}` };
+
+    // `auth-keys` allows min(20, writeMax) requests per window instead of the `write` policy's 50.
+    const apiKeys = await app.handle(new Request('http://a/xy/v1/core/auth/api-keys', { method: 'POST', headers }));
+    expect(apiKeys.status).toBe(200);
+    expect(apiKeys.headers.get('ratelimit-limit')).toBe('20');
+
+    const health = await app.handle(new Request('http://localhost/v1/core/health/'));
+    expect(health.status).toBe(200);
+    expect(health.headers.get('ratelimit-limit')).toBeNull();
+  });
+
+  test('duplicate-slash spellings are either not routed or limited under the auth policy', async () => {
+    const app = createLoginApp();
+    for (const url of [
+      'http://localhost/v1/core//auth/login',
+      'http://localhost//v1/core/auth/login',
+      'http://localhost/v1/core/auth//login',
+    ]) {
+      const res = await app.handle(
+        new Request(url, { method: 'POST', headers: { authorization: `Bearer ${makeHs256Jwt(secret, 'user-x')}` } })
+      );
+      if (res.status === 404) {
+        expect(res.headers.get('ratelimit-limit')).toBeNull();
+      } else {
+        expect(res.headers.get('ratelimit-limit')).toBe('2');
+      }
+    }
+  });
+
+  test('all spellings of the login endpoint share one bucket per client IP', async () => {
+    const app = createLoginApp();
+    const headers = { 'x-forwarded-for': '198.51.100.30, 100.64.0.10' };
+    const canonical = await app.handle(new Request('http://localhost/v1/core/auth/login', { method: 'POST', headers }));
+    expect(canonical.status).toBe(200);
+    const trailing = await app.handle(
+      new Request('http://localhost/v1/core/auth/login/', {
+        method: 'POST',
+        headers: { ...headers, authorization: `Bearer ${makeHs256Jwt(secret, 'user-a')}` },
+      })
+    );
+    expect(trailing.status).toBe(200);
+    const blocked = await app.handle(new Request('http://abc//v1/core/auth/login', { method: 'POST', headers }));
+    expect(blocked.status).toBe(429);
+  });
+
+  test('the core app limits a trailing-slash login with a valid Bearer JWT by client IP', async () => {
+    const config = loadConfig({ NODE_ENV: 'test', JWT_SECRET: secret, RATE_LIMIT_AUTH_MAX: '2' });
+    const db: Database = {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      healthCheck: async () => true,
+      close: async () => {},
+    };
+    const app = buildApp({ config, db, enableRateLimitInTest: true });
+    const login = (attempt: number) =>
+      app.handle(
+        new Request('http://localhost/v1/core/auth/login/', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-forwarded-for': '198.51.100.40, 100.64.0.10',
+            authorization: `Bearer ${makeHs256Jwt(secret, `user-${attempt}`)}`,
+          },
+          body: JSON.stringify({ email: 'nobody@example.com', password: 'not-the-password' }),
+        })
+      );
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const res = await login(attempt);
+      expect(res.status).toBe(401);
+      expect(res.headers.get('ratelimit-limit')).toBe('2');
+    }
+    const blocked = await login(2);
+    expect(blocked.status).toBe(429);
+    expect(await policyOf(blocked)).toBe('auth');
+  });
+
+  test('ordinary routes keep their policy and JWT keying through the plugin', async () => {
+    const app = new Elysia()
+      .use(
+        createRateLimitPlugin({
+          max: 5,
+          authMax: 2,
+          writeMax: 3,
+          windowMs: 60_000,
+          jwtSecret: secret,
+          now: () => 300_000,
+        })
+      )
+      .get('/v1/core/users', () => ({ ok: true }))
+      .patch('/v1/core/users/:id', () => ({ ok: true }));
+    const headers = (sub: string) => ({
+      'x-forwarded-for': '198.51.100.50, 100.64.0.10',
+      authorization: `Bearer ${makeHs256Jwt(secret, sub)}`,
+    });
+
+    const read = await app.handle(new Request('http://localhost/v1/core/users', { headers: headers('user-a') }));
+    expect(read.status).toBe(200);
+    expect(read.headers.get('ratelimit-limit')).toBe('5');
+
+    // Writes stay keyed by the verified JWT subject: two users behind one IP have separate buckets.
+    for (const sub of ['user-a', 'user-b']) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const res = await app.handle(
+          new Request('http://localhost/v1/core/users/123/', { method: 'PATCH', headers: headers(sub) })
+        );
+        expect(res.status).toBe(200);
+        expect(res.headers.get('ratelimit-limit')).toBe('3');
+      }
+    }
+    const blocked = await app.handle(
+      new Request('http://localhost/v1/core/users/123', { method: 'PATCH', headers: headers('user-a') })
+    );
+    expect(blocked.status).toBe(429);
+    expect(await policyOf(blocked)).toBe('write');
   });
 });
