@@ -286,6 +286,10 @@ func ValidateZIPContent(data []byte) error {
 	if int64(len(data)) > MaxZIPBytes {
 		return apperr.TooLarge("ZIP archive exceeds maximum inspectable size (32 MiB)")
 	}
+	// Bound the central directory before archive/zip materializes it.
+	if err := preflightZIPDirectory(data); err != nil {
+		return err
+	}
 	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return apperr.Validation("invalid or corrupted ZIP archive")
