@@ -426,8 +426,12 @@ jobs:
   live-smoke-test:
     name: Post-Deploy Live Verification
     needs: [deploy-railway]
+    # The implicit success() also looks at the jobs before deploy-railway, and some of them are
+    # skipped on every partial deploy. Check the deploy's own result instead, so this still skips
+    # when the deploy failed or was skipped.
     if: |
-      success() &&
+      needs.deploy-railway.result == 'success' &&
+      !cancelled() &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -437,7 +441,7 @@ jobs:
           set -euo pipefail
           check_url() {
             local url="$1"
-            for attempt in 1 2 3 4 5; do
+            for _ in 1 2 3 4 5; do
               if curl -fsS --max-time 10 "$url" >/dev/null; then
                 return 0
               fi
