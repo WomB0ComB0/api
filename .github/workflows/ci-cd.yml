@@ -53,6 +53,9 @@ jobs:
       # then never deploy that push's changes. Deploy runs compare with the head commit of the last
       # successful push or manual run on the branch instead, and deploy everything when that commit
       # can't be found or isn't an ancestor of this one (unless it already contains this one).
+      # Runs after it that didn't succeed may still have deployed some services at their own head
+      # commit, so deploy everything as well when such a commit differs from this one in a file
+      # that the last successful one doesn't, as when a change those runs deployed is reverted.
       - name: Find the last deployed commit
         id: base
         if: |
@@ -76,25 +79,37 @@ jobs:
           workflow_file="${WORKFLOW_REF%%@*}"
           workflow_file="${workflow_file##*/}"
 
-          # Pull request runs from a fork branch with the same name aren't deploys, so only push
-          # and manual runs count. The API lists the newest runs first.
-          if ! base=$(gh api --method GET "repos/${REPO}/actions/workflows/${workflow_file}/runs" \
-                -f branch="$BRANCH" -f status=success -F per_page=50 -F exclude_pull_requests=true |
-              jq -r --argjson run_id "$RUN_ID" '
-                [.workflow_runs[]
-                  | select(.event == "push" or .event == "workflow_dispatch")
-                  | select(.id != $run_id)][0].head_sha // empty'); then
+          if ! runs=$(gh api --method GET "repos/${REPO}/actions/workflows/${workflow_file}/runs" \
+                -f branch="$BRANCH" -F per_page=100 -F exclude_pull_requests=true); then
             deploy_everything "Could not list the earlier runs of this workflow."
           fi
-          if [ -z "$base" ]; then
-            deploy_everything "No earlier successful push or manual run on ${BRANCH}."
+          # The head commit of the newest successful run, then those of the runs after it that
+          # didn't succeed. Only finished push and manual runs count: pull request runs from a fork
+          # branch with the same name aren't deploys, and the run of a newer push may be waiting
+          # behind this one. The API lists the newest runs first.
+          if ! listed=$(jq -r --argjson run_id "$RUN_ID" '
+                [.workflow_runs[]
+                  | select(.event == "push" or .event == "workflow_dispatch")
+                  | select(.status == "completed" and .id != $run_id)] as $runs
+                | ([$runs[].conclusion] | index("success")) as $last
+                | if $last == null then empty
+                  else $runs[$last].head_sha, $runs[:$last][].head_sha end' <<<"$runs"); then
+            deploy_everything "Could not read the earlier runs of this workflow."
           fi
-          if ! [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
-            deploy_everything "The last successful run has an unexpected head commit."
+          if [ -z "$listed" ]; then
+            deploy_everything "No successful push or manual run in the last 100 runs on ${BRANCH}."
           fi
-          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            deploy_everything "The last deployed commit ${base} is not in this clone."
-          fi
+          mapfile -t heads <<<"$listed"
+          for sha in "${heads[@]}"; do
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              deploy_everything "An earlier run has an unexpected head commit."
+            fi
+            if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              deploy_everything "The head commit ${sha} of an earlier run is not in this clone."
+            fi
+          done
+          base="${heads[0]}"
+
           if ! git merge-base --is-ancestor "$base" "$HEAD_SHA"; then
             if ! git merge-base --is-ancestor "$HEAD_SHA" "$base"; then
               deploy_everything "The last deployed commit ${base} is not an ancestor of ${HEAD_SHA}."
@@ -102,6 +117,21 @@ jobs:
             # A re-run of an older run. Production already has this commit, so don't roll it back.
             echo "::notice::${HEAD_SHA} is already part of the last deployed commit ${base}, so nothing counts as changed."
             base="$HEAD_SHA"
+          else
+            if ! changed=$(git diff --name-only --no-renames "$base" "$HEAD_SHA"); then
+              deploy_everything "Could not compare ${base} with ${HEAD_SHA}."
+            fi
+            for sha in "${heads[@]:1}"; do
+              if ! git merge-base --is-ancestor "$sha" "$HEAD_SHA"; then
+                deploy_everything "A run since the last deploy that didn't succeed ran on ${sha}, which is not an ancestor of ${HEAD_SHA}."
+              fi
+              if ! since=$(git diff --name-only --no-renames "$sha" "$HEAD_SHA"); then
+                deploy_everything "Could not compare ${sha} with ${HEAD_SHA}."
+              fi
+              if [ -n "$(LC_ALL=C comm -23 <(LC_ALL=C sort -u <<<"$since") <(LC_ALL=C sort -u <<<"$changed"))" ]; then
+                deploy_everything "A run since the last deploy that didn't succeed ran on ${sha}, and files changed since then are back to how they were at ${base}."
+              fi
+            done
           fi
 
           echo "Detecting changes from the last deployed commit ${base} to ${HEAD_SHA}."
