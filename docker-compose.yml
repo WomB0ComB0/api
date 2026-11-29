@@ -104,7 +104,7 @@ services:
 
   # Hasura GraphQL Engine (Links API with auto-applied metadata)
   hasura:
-    image: hasura/graphql-engine:v2.43.0.cli-migrations-v3
+    image: hasura/graphql-engine:v2.45.12.cli-migrations-v3
     container_name: api-hasura
     restart: unless-stopped
     environment:
