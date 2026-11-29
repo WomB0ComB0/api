@@ -59,7 +59,7 @@ Key security invariants in Media Service:
 ## 5. Core Service — Elysia Best Practices
 
 - **Feature Modules:** `src/modules/{utility,health,auth,users}` separate `model.ts` (TypeBox `t` schemas + `UnwrapSchema`), `service.ts` (pure business logic decoupled from Elysia `Context`), and `index.ts` (Elysia controller).
-- **Macros & Auth:** Named, scoped macros (`auth: true`, `admin: true`) in `src/plugins/auth.ts` enforce mandatory JWT `exp`, `read`-scope enforcement on API keys, and JWT-only mutations/admin access.
+- **Macros & Auth:** Named, scoped macros (`auth: true`, `jwtAuth: true`, `admin: true`) in `src/plugins/auth.ts` enforce HS256-only verification with a mandatory JWT `exp`, and JWT-only mutations/admin access (`jwtAuth`, which `admin` builds on, refuses API keys, and its operations list only `bearerAuth` in the OpenAPI spec). Handlers enforce the `read` scope on API keys.
 - **Security Headers & Rate Limits:** Global `onRequest` security headers + `Cache-Control: no-store` on all `2xx`/`4xx`/`5xx`, distributed Upstash Redis rate limiting with dual IP + API-key buckets, and 2-second coalesced `/health/ready`.
 - **Production Binary:** Built with `bun install --frozen-lockfile` and `bun build --compile --minify-whitespace --minify-syntax --target bun --external pg`.
 

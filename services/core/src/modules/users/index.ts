@@ -62,9 +62,6 @@ export function createUsersModule(db: Database, config: AppConfig) {
     .patch(
       '/:id',
       async ({ authUser, params, body }) => {
-        if (authUser.authType !== 'jwt') {
-          return status(403, { error: 'API keys cannot modify user accounts; authenticate with a Bearer JWT' });
-        }
         if (authUser.role !== 'admin' && authUser.id !== params.id) {
           return status(403, { error: 'Forbidden' });
         }
@@ -83,7 +80,7 @@ export function createUsersModule(db: Database, config: AppConfig) {
         return updated;
       },
       {
-        auth: true,
+        jwtAuth: true,
         params: UsersModel.idParam,
         body: UsersModel.updateBody,
         response: {
@@ -102,9 +99,6 @@ export function createUsersModule(db: Database, config: AppConfig) {
     .delete(
       '/:id',
       async ({ authUser, params }) => {
-        if (authUser.authType !== 'jwt') {
-          return status(403, { error: 'API keys cannot delete user accounts; authenticate with a Bearer JWT' });
-        }
         if (authUser.role !== 'admin' && authUser.id !== params.id) {
           return status(403, { error: 'Forbidden' });
         }
@@ -115,7 +109,7 @@ export function createUsersModule(db: Database, config: AppConfig) {
         return status(204, undefined);
       },
       {
-        auth: true,
+        jwtAuth: true,
         params: UsersModel.idParam,
         response: {
           204: t.Void(),

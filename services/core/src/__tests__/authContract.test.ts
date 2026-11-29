@@ -35,6 +35,30 @@ function required<T>(value: T | null | undefined, what: string): T {
   return value;
 }
 
+type HttpMethod = 'get' | 'head' | 'post' | 'put' | 'patch' | 'delete';
+
+interface OpenApiOperation {
+  security?: unknown;
+  requestBody?: {
+    content: {
+      'application/json'?: {
+        schema: { properties?: { scopes?: { description?: string; items?: { enum?: string[] } } } };
+      };
+    };
+  };
+}
+
+interface OpenApiSpec {
+  paths: Record<string, Partial<Record<HttpMethod, OpenApiOperation>>>;
+  components: { securitySchemes: { apiKeyAuth?: { description?: string } } };
+}
+
+async function fetchSpec(app: ReturnType<typeof buildApp>): Promise<OpenApiSpec> {
+  const res = await app.handle(new Request('http://localhost/v1/core/openapi.json'));
+  expect(res.status).toBe(200);
+  return (await res.json()) as OpenApiSpec;
+}
+
 /** Signs a JWT by hand, with the given HMAC algorithm and the test secret. */
 function signHmacJwt(alg: keyof typeof HMAC_DIGEST, payload: Record<string, unknown>): string {
   const signingInput = `${encodeSegment({ alg, typ: 'JWT' })}.${encodeSegment(payload)}`;
@@ -107,5 +131,151 @@ describe('access token verification', () => {
       new Request('http://localhost/v1/core/auth/me', { headers: { authorization: `Bearer ${legacy}` } })
     );
     expect(legacyRes.status).toBe(200);
+  });
+});
+
+describe('published OpenAPI security', () => {
+  const JWT_ONLY = [{ bearerAuth: [] }];
+  const JWT_OR_API_KEY = [{ bearerAuth: [] }, { apiKeyAuth: [] }];
+
+  interface Ids {
+    self: string;
+    other: string;
+    apiKey: string;
+  }
+
+  interface SecuredOperation {
+    security: typeof JWT_ONLY | typeof JWT_OR_API_KEY;
+    request: (ids: Ids, headers: Record<string, string>) => Request;
+    /** Status for an admin JWT: the strongest credential, so it must always get through. */
+    jwtStatus: number;
+  }
+
+  const url = (path: string) => `http://localhost/v1/core${path}`;
+  const json = (headers: Record<string, string>) => ({ ...headers, 'content-type': 'application/json' });
+
+  // Every operation the spec marks as secured. The test fails when the spec gains one that is not here.
+  const SECURED: Record<string, SecuredOperation> = {
+    'GET /v1/core/auth/me': {
+      security: JWT_OR_API_KEY,
+      request: (_ids, headers) => new Request(url('/auth/me'), { headers }),
+      jwtStatus: 200,
+    },
+    'GET /v1/core/users/{id}': {
+      security: JWT_OR_API_KEY,
+      request: (ids, headers) => new Request(url(`/users/${ids.self}`), { headers }),
+      jwtStatus: 200,
+    },
+    'POST /v1/core/auth/api-keys': {
+      security: JWT_ONLY,
+      request: (_ids, headers) =>
+        new Request(url('/auth/api-keys'), {
+          method: 'POST',
+          headers: json(headers),
+          body: JSON.stringify({ name: 'contract' }),
+        }),
+      jwtStatus: 201,
+    },
+    'GET /v1/core/auth/api-keys': {
+      security: JWT_ONLY,
+      request: (_ids, headers) => new Request(url('/auth/api-keys'), { headers }),
+      jwtStatus: 200,
+    },
+    'DELETE /v1/core/auth/api-keys/{id}': {
+      security: JWT_ONLY,
+      request: (ids, headers) => new Request(url(`/auth/api-keys/${ids.apiKey}`), { method: 'DELETE', headers }),
+      jwtStatus: 204,
+    },
+    'GET /v1/core/users': {
+      security: JWT_ONLY,
+      request: (_ids, headers) => new Request(url('/users'), { headers }),
+      jwtStatus: 200,
+    },
+    'PATCH /v1/core/users/{id}': {
+      security: JWT_ONLY,
+      request: (ids, headers) =>
+        new Request(url(`/users/${ids.self}`), {
+          method: 'PATCH',
+          headers: json(headers),
+          body: JSON.stringify({ name: 'Renamed' }),
+        }),
+      jwtStatus: 200,
+    },
+    'DELETE /v1/core/users/{id}': {
+      security: JWT_ONLY,
+      request: (ids, headers) => new Request(url(`/users/${ids.other}`), { method: 'DELETE', headers }),
+      jwtStatus: 204,
+    },
+  };
+
+  test('JWT-only operations list bearerAuth alone, and each operation accepts exactly what it lists', async () => {
+    const { db, api, app, register } = await setUp();
+
+    const spec = await fetchSpec(app);
+    const published: Record<string, unknown> = {};
+    for (const [path, operations] of Object.entries(spec.paths)) {
+      for (const [method, operation] of Object.entries(operations)) {
+        if (operation.security !== undefined) published[`${method.toUpperCase()} ${path}`] = operation.security;
+      }
+    }
+    expect(Object.keys(published).sort()).toEqual(Object.keys(SECURED).sort());
+    for (const [operation, { security }] of Object.entries(SECURED)) {
+      expect({ operation, security: published[operation] }).toEqual({ operation, security });
+    }
+
+    // An admin JWT and a `read` API key held by the same admin, so only the credential type differs.
+    const admin = await register('admin');
+    const other = await register('other');
+    required(db.users.get(admin.user.id), 'admin row').role = 'admin';
+    const adminLogin = await api.v1.core.auth.login.post({ email: 'admin@example.com', password: PASSWORD });
+    const jwtHeaders = { authorization: `Bearer ${required(adminLogin.data, 'admin login').access_token}` };
+    const keys = api.v1.core.auth['api-keys'];
+    const readKeyRes = await keys.post({ name: 'read', scopes: ['read'] }, { headers: jwtHeaders });
+    const readKey = required(readKeyRes.data, 'read key');
+    const spareKeyRes = await keys.post({ name: 'spare' }, { headers: jwtHeaders });
+    const spareKey = required(spareKeyRes.data, 'spare key');
+    const ids: Ids = { self: admin.user.id, other: other.user.id, apiKey: spareKey.id };
+
+    for (const [operation, entry] of Object.entries(SECURED)) {
+      const anonymous = await app.handle(entry.request(ids, {}));
+      expect({ operation, status: anonymous.status }).toEqual({ operation, status: 401 });
+
+      const viaKey = await app.handle(entry.request(ids, { 'x-api-key': readKey.api_key }));
+      const keyStatus = entry.security === JWT_ONLY ? 403 : 200;
+      expect({ operation, status: viaKey.status }).toEqual({ operation, status: keyStatus });
+
+      // The same key sent as `Authorization: Bearer mk_live_...` is treated the same way.
+      const viaBearerKey = await app.handle(entry.request(ids, { authorization: `Bearer ${readKey.api_key}` }));
+      expect({ operation, status: viaBearerKey.status }).toEqual({ operation, status: keyStatus });
+    }
+
+    // Last, because the JWT requests delete a key and a user.
+    for (const [operation, entry] of Object.entries(SECURED)) {
+      const viaJwt = await app.handle(entry.request(ids, jwtHeaders));
+      expect({ operation, status: viaJwt.status }).toEqual({ operation, status: entry.jwtStatus });
+    }
+  });
+
+  test('a JWT-only operation still answers 401, not 403, to an API key that is invalid', async () => {
+    const { app } = await setUp();
+    const res = await app.handle(
+      new Request('http://localhost/v1/core/auth/api-keys', { headers: { 'x-api-key': `mk_live_${randomUUID()}` } })
+    );
+    expect(res.status).toBe(401);
+  });
+
+  test('the spec says which API key scopes do anything', async () => {
+    const { app } = await setUp();
+    const spec = await fetchSpec(app);
+
+    const createKey = spec.paths['/v1/core/auth/api-keys']?.post;
+    const scopes = createKey?.requestBody?.content['application/json']?.schema.properties?.scopes;
+    expect(scopes?.items?.enum).toEqual(['read', 'write', 'media', 'links']);
+    expect(scopes?.description).toContain('Only `read` is checked');
+    expect(scopes?.description).toContain('`write`, `media` and `links` are reserved');
+
+    const apiKeyScheme = spec.components.securitySchemes.apiKeyAuth?.description ?? '';
+    expect(apiKeyScheme).toContain('GET /v1/core/auth/me and GET /v1/core/users/{id}');
+    expect(apiKeyScheme).toContain('`read` scope');
   });
 });
