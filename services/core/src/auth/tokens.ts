@@ -3,13 +3,21 @@ import { toPositiveInt } from '@resq-systems/types';
 
 export type UserRole = 'user' | 'admin';
 
+/**
+ * The only Hasura role a token ever carries. Hasura's built-in `admin` role skips every permission
+ * and the allow-list, so admin accounts get `user` too: the links metadata scopes that role to the
+ * caller's own rows and checks core.users.role where an admin may do more (publishing links).
+ * Operators who need unrestricted access use the admin secret on the private network.
+ */
+export type HasuraRole = 'user';
+
 export type AccessTokenPayload = {
   sub: string;
   email: string;
   role: UserRole;
   'https://hasura.io/jwt/claims': {
-    'x-hasura-default-role': UserRole;
-    'x-hasura-allowed-roles': UserRole[];
+    'x-hasura-default-role': HasuraRole;
+    'x-hasura-allowed-roles': HasuraRole[];
     'x-hasura-user-id': string;
   };
 };
@@ -19,14 +27,13 @@ export function buildAccessTokenPayload(user: {
   email: string;
   role: UserRole;
 }): AccessTokenPayload {
-  const allowedRoles: UserRole[] = user.role === 'admin' ? ['user', 'admin'] : ['user'];
   return {
     sub: user.id,
     email: user.email,
     role: user.role,
     'https://hasura.io/jwt/claims': {
-      'x-hasura-default-role': user.role,
-      'x-hasura-allowed-roles': allowedRoles,
+      'x-hasura-default-role': 'user',
+      'x-hasura-allowed-roles': ['user'],
       'x-hasura-user-id': user.id,
     },
   };

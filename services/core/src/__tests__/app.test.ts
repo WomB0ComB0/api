@@ -107,7 +107,12 @@ describe('Core API Service (Elysia + Eden Treaty)', () => {
     const statusRes = await api.v1.core.status.get();
     expect(statusRes.status).toBe(200);
     expect(statusRes.data?.status).toBe('ok');
-    expect(statusRes.data?.memory_mb.rss).toBeGreaterThan(0);
+
+    // /status is public: it names the service and version, and nothing about the runtime, the
+    // environment or the rate limiter.
+    const rawStatus = await app.handle(new Request('http://localhost/v1/core/status'));
+    expect(rawStatus.headers.get('cache-control')).toBe('no-store');
+    expect(await rawStatus.json()).toEqual({ status: 'ok', service: 'core', version: '1.0.0' });
 
     const versionRes = await api.v1.core.version.get();
     expect(versionRes.status).toBe(200);
@@ -382,6 +387,17 @@ describe('Core API Service (Elysia + Eden Treaty)', () => {
     const adminLogin = await api.v1.core.auth.login.post({
       email: 'u1@example.com',
       password: 'StrongPassword123!',
+    });
+
+    // Core and media authorize admins by the top-level role claim. Hasura gets only its `user`
+    // role, never its built-in `admin` superuser role, which would skip permissions and the
+    // allow-list.
+    const adminClaims = decodeJwtPayload(adminLogin.data!.access_token);
+    expect(adminClaims['role']).toBe('admin');
+    expect(adminClaims['https://hasura.io/jwt/claims']).toEqual({
+      'x-hasura-default-role': 'user',
+      'x-hasura-allowed-roles': ['user'],
+      'x-hasura-user-id': u1.user.id,
     });
 
     // Even an admin's API key cannot access JWT-only admin endpoints

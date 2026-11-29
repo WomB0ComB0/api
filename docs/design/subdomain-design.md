@@ -489,7 +489,7 @@ only, never `innerHTML`.
 ```
 
 - api: `PROBE_URL = /v1/core/status`; if `d.status === 'ok'`:
-  `set('live', 'Live', 'limiter ' + (d.rate_limiter?.store_mode || 'active') + ' · core v' + (d.version || '1.0.0') + ' · up ' + up(d.uptime_seconds || 0))`,
+  `set('live', 'Live', 'core v' + (d.version || '1.0.0'))`,
   else `set('ongoing', 'Degraded', 'core ' + (d.status || 'unknown'))`.
 - cdn: `PROBE_URL = /health/metrics`; if `d.status === 'healthy'`:
   `set('live', 'Live', 'edge healthy · limiter ' + (d.rateLimiter?.mode || 'edge'))`,

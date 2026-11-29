@@ -34,6 +34,7 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 
 const BASE_URL = (process.env['GATEWAY_URL'] ?? '').replace(/\/+$/, '');
@@ -193,6 +194,72 @@ function varyTokens(response: Response): string[] {
 /** Every response header name except Date, lower-cased and sorted. */
 function headerNames(response: Response): string[] {
   return [...response.headers.keys()].filter((name) => name !== 'date').sort();
+}
+
+interface RawResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+/**
+ * Sends one HTTP/1.1 request over a plain socket and reads one response. fetch manages the
+ * Connection and Upgrade headers itself, so a WebSocket handshake has to be written by hand.
+ */
+function rawRequest(
+  method: string,
+  path: string,
+  headers: Record<string, string>,
+  body = '',
+): Promise<RawResponse> {
+  const url = new URL(BASE_URL);
+  const lines = [`${method} ${path} HTTP/1.1`, `Host: ${url.host}`];
+  for (const [name, value] of Object.entries(headers)) lines.push(`${name}: ${value}`);
+  if (body) lines.push(`Content-Length: ${Buffer.byteLength(body)}`);
+  const request = `${lines.join('\r\n')}\r\n\r\n${body}`;
+
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: url.hostname, port: Number(url.port) });
+    let received = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error(`no complete response to ${method} ${path}`));
+    }, UPSTREAM_FETCH_TIMEOUT_MS);
+
+    function finish(result: RawResponse): void {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(result);
+    }
+
+    socket.on('connect', () => socket.write(request));
+    socket.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    socket.on('data', (chunk: Buffer) => {
+      received = Buffer.concat([received, chunk]);
+      const headerEnd = received.indexOf('\r\n\r\n');
+      if (headerEnd < 0) return;
+      const [statusLine = '', ...headerLines] = received
+        .subarray(0, headerEnd)
+        .toString('latin1')
+        .split('\r\n');
+      const parsed: Record<string, string> = {};
+      for (const line of headerLines) {
+        const colon = line.indexOf(':');
+        parsed[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+      }
+      const length = Number(parsed['content-length'] ?? '0');
+      const rest = received.subarray(headerEnd + 4);
+      if (rest.length < length) return;
+      finish({
+        status: Number(statusLine.split(' ')[1]),
+        headers: parsed,
+        body: rest.subarray(0, length).toString('utf8'),
+      });
+    });
+  });
 }
 
 /**
@@ -566,6 +633,67 @@ describe('gateway-owned responses', () => {
       expect(response.headers.get('content-type')).toBe('application/json');
       expect(response.headers.get('cache-control')).toBe('no-store');
       expect(await response.json()).toEqual({ error: 'Not found' });
+    });
+  }
+});
+
+// Hasura reads the headers of a WebSocket session from its connection_init message, which the
+// gateway cannot strip, so every upgrade on a Hasura route is refused before it is proxied. The
+// upstream in the test container is a closed port, so a request that was proxied would be a 502.
+const UPGRADE_REFUSED_BODY = '{"error":"Upgrade not allowed"}';
+const WEBSOCKET_HANDSHAKE = {
+  'Sec-WebSocket-Key': Buffer.from('gateway-test-key').toString('base64'),
+  'Sec-WebSocket-Version': '13',
+  'Sec-WebSocket-Protocol': 'graphql-transport-ws',
+};
+const UPGRADE_VARIANTS: [string, string, Record<string, string>][] = [
+  ['GET', 'a WebSocket handshake', { Connection: 'Upgrade', Upgrade: 'websocket', ...WEBSOCKET_HANDSHAKE }],
+  ['GET', 'mixed-case tokens', { Connection: 'keep-alive, upgrade', Upgrade: 'WebSocket', ...WEBSOCKET_HANDSHAKE }],
+  ['GET', 'an Upgrade header without Connection', { Upgrade: 'websocket' }],
+  ['GET', 'an h2c upgrade', { Connection: 'Upgrade, HTTP2-Settings', Upgrade: 'h2c', 'HTTP2-Settings': '' }],
+  ['POST', 'a POST with an Upgrade header', { Connection: 'Upgrade', Upgrade: 'websocket', 'Content-Type': 'application/json' }],
+];
+
+describe('Hasura routes refuse protocol upgrades', () => {
+  for (const path of ['/v1/links/graphql', '/v1/links/v1/graphql', '/v1/links/healthz']) {
+    for (const [method, label, headers] of UPGRADE_VARIANTS) {
+      test(`${method} ${path} with ${label} is refused at the gateway`, async () => {
+        const body = method === 'POST' ? '{"query":"{ __typename }"}' : '';
+        const response = await rawRequest(method, path, headers, body);
+        expect(response.status).toBe(403);
+        expect(response.body).toBe(UPGRADE_REFUSED_BODY);
+        expect(response.headers['content-type']).toBe('application/json');
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.headers['upgrade']).toBeUndefined();
+        expect(response.headers['sec-websocket-accept']).toBeUndefined();
+        for (const [name, value] of Object.entries(SITE_HEADERS)) {
+          expect([name, response.headers[name]]).toEqual([name, value]);
+        }
+      });
+    }
+  }
+});
+
+// request_body answers 413 for a body over the route's cap before anything is proxied, so these
+// come back at once although the upstream is a closed port. The caps are 1KB on the health probe
+// and 256KB on GraphQL (Caddy's KB is 1000 bytes).
+const HASURA_OVERSIZED_BODIES: [string, number][] = [
+  ['/v1/links/healthz', 2 * 1024],
+  ['/v1/links/graphql', 300 * 1024],
+  ['/v1/links/v1/graphql', 300 * 1024],
+];
+
+describe('Hasura routes cap request bodies', () => {
+  for (const [path, size] of HASURA_OVERSIZED_BODIES) {
+    test(`POST ${path} with a ${size}-byte body is a bare 413`, async () => {
+      const response = await fetch(`${BASE_URL}${path}`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Accept-Encoding': 'identity', 'Content-Type': 'application/json' },
+        body: 'x'.repeat(size),
+      });
+      expectBareError(`POST ${path}`, response, 413, 'same-site');
+      expect(await response.text()).toBe('');
     });
   }
 });

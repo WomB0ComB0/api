@@ -200,6 +200,20 @@
 		}
 	}
 
+	# Hasura's WebSocket transport sends its headers inside the connection_init message, where
+	# header_up below cannot strip them, and no client uses subscriptions. So the Hasura routes refuse
+	# every protocol upgrade (an HTTP/1.1 Upgrade header, or the :protocol pseudo-header of an HTTP/2
+	# extended CONNECT) here, before anything is proxied. This handle must stay above the two below.
+	@links_upgrade {
+		path /v1/links/v1/graphql /v1/links/graphql /v1/links/healthz
+		expression `header({'Upgrade': '*'}) || header({':protocol': '*'})`
+	}
+	handle @links_upgrade {
+		header Content-Type application/json
+		header Cache-Control "no-store"
+		respond `{"error":"Upgrade not allowed"}` 403
+	}
+
 	# Fail-closed Hasura allowlist: expose ONLY public GraphQL + healthz and strip admin secret header
 	# so /v1/metadata, /v1/query, /v2/query, /v1/version, /console, and admin-secret brute-forcing are blocked at the gateway.
 	@links_graphql path /v1/links/v1/graphql /v1/links/graphql
@@ -217,6 +231,10 @@
 
 	@links_health path /v1/links/healthz
 	handle @links_health {
+		# A health probe sends no body.
+		request_body {
+			max_size 1KB
+		}
 		rewrite * /healthz
 		reverse_proxy {$HASURA_UPSTREAM:hasura.railway.internal:8080} {
 			header_up -X-Hasura-Admin-Secret

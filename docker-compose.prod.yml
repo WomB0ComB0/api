@@ -16,9 +16,15 @@ services:
       - "traefik.http.routers.dashboard.middlewares=dashboard-auth"
       - "traefik.http.middlewares.dashboard-auth.basicauth.users=${TRAEFIK_DASHBOARD_USER}:${TRAEFIK_DASHBOARD_PASSWORD}"
 
+  # docker-compose.yml falls back to published development values for the database password, the
+  # shared JWT key, the media signing secret and the Hasura admin secret so `make dev` works without
+  # a .env. Production must never run on those, so every secret here is required (${VAR:?}) and
+  # compose refuses to start without it.
   core-service:
     environment:
       NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL for production}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET for production}
     deploy:
       replicas: 2
       resources:
@@ -32,6 +38,9 @@ services:
   media-service:
     environment:
       GO_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL for production}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET for production}
+      SIGNING_SECRET: ${SIGNING_SECRET:?set SIGNING_SECRET for production}
     deploy:
       replicas: 2
       resources:
@@ -44,6 +53,9 @@ services:
 
   hasura:
     environment:
+      HASURA_GRAPHQL_DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL for production}
+      HASURA_GRAPHQL_ADMIN_SECRET: ${HASURA_GRAPHQL_ADMIN_SECRET:?set HASURA_GRAPHQL_ADMIN_SECRET for production}
+      HASURA_GRAPHQL_JWT_SECRET: ${HASURA_GRAPHQL_JWT_SECRET:?set HASURA_GRAPHQL_JWT_SECRET for production}
       HASURA_GRAPHQL_ENABLE_CONSOLE: "false"
       HASURA_GRAPHQL_ENABLE_ALLOWLIST: "true"
       HASURA_GRAPHQL_DEV_MODE: "false"
@@ -58,6 +70,8 @@ services:
           memory: 512M
 
   postgres:
+    environment:
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:?set DATABASE_PASSWORD for production}
     deploy:
       resources:
         limits:

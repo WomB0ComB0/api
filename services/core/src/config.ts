@@ -53,9 +53,15 @@ export interface AppConfig {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const parsed = envSchema.parse(env);
 
-  const jwtSecret = parsed.JWT_SECRET || (parsed.NODE_ENV === 'production' ? '' : DEFAULT_DEV_JWT_SECRET);
-  if (parsed.NODE_ENV === 'production' && (jwtSecret.length < 32 || jwtSecret === DEFAULT_DEV_JWT_SECRET)) {
-    throw new Error('JWT_SECRET must be a non-default secret of at least 32 characters in production');
+  // The published development secret is only ever used when NODE_ENV says development or test
+  // outright. An unset NODE_ENV (which the schema reads as development) gets no default, so a
+  // deployment that forgets NODE_ENV still needs a real JWT_SECRET.
+  const allowsDevSecret = env['NODE_ENV'] === 'development' || env['NODE_ENV'] === 'test';
+  const jwtSecret = parsed.JWT_SECRET || (allowsDevSecret ? DEFAULT_DEV_JWT_SECRET : '');
+  if (!allowsDevSecret && (jwtSecret.length < 32 || jwtSecret === DEFAULT_DEV_JWT_SECRET)) {
+    throw new Error(
+      'JWT_SECRET must be a non-default secret of at least 32 characters unless NODE_ENV is development or test'
+    );
   }
 
   const databaseUrl =

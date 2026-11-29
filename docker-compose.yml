@@ -102,7 +102,9 @@ services:
     networks:
       - api-network
 
-  # Hasura GraphQL Engine (Links API with auto-applied metadata)
+  # Hasura GraphQL Engine (Links API with auto-applied migrations and metadata)
+  # The secret defaults below are for local development only; docker-compose.prod.yml requires
+  # real values for every one of them.
   hasura:
     image: hasura/graphql-engine:v2.45.12.cli-migrations-v3
     container_name: api-hasura
@@ -119,6 +121,7 @@ services:
       HASURA_GRAPHQL_LOG_LEVEL: info
     volumes:
       - ./hasura/metadata:/hasura-metadata:ro
+      - ./hasura/migrations:/hasura-migrations:ro
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.hasura.rule=(Host(`api.mikeodnis.dev`) || Host(`localhost`) || Host(`127.0.0.1`)) && PathPrefix(`/v1/links`)"

@@ -14,8 +14,8 @@
 
 ## Services
 
-- **Core Service (`/v1/core`)**: ElysiaJS + Bun — registration, login, rotating refresh tokens, HS256 JWTs (`exp` required) with Hasura claims, scoped `mk_live_*` API keys (`read` scope enforced; JWT-only key/account/admin management), user profiles, and runtime metrics (`/v1/core/status`).
-- **Media Service (`/v1/media`)**: Go Chi — magic-byte & SVG verified multipart uploads (up to 100 MiB; SVG 2 MiB) to Cloudflare R2, quarantined `staging/*` presigned PUTs with ETag-pinned atomic promotion, HMAC-SHA256 `private/*` CDN URL signing, asset listing/deletion, and Cloudflare edge cache purging.
+- **Core Service (`/v1/core`)**: ElysiaJS + Bun — registration, login, rotating refresh tokens, HS256 JWTs (`exp` required) with Hasura claims, scoped `mk_live_*` API keys (`read` scope enforced; JWT-only key/account/admin management), user profiles, and a public service status (`/v1/core/status`).
+- **Media Service (`/v1/media`)**: Go Chi — magic-byte & SVG verified multipart uploads (up to 100 MiB; SVG 2 MiB) to Cloudflare R2, quarantined `staging/*` presigned PUTs signed for an exact `Content-Length`, with ETag-pinned atomic promotion, HMAC-SHA256 `private/*` CDN URL signing, asset listing/deletion, and Cloudflare edge cache purging.
 - **Links GraphQL (`/v1/links/graphql`, `/v1/links/v1/graphql`)**: Allow-listed Hasura GraphQL Engine (`256KB` body cap; admin/metadata/SQL/console routes blocked at gateway) serving `links.mikeodnis.dev`.
 - **Health Aggregator (`/health`)**: 2s coalesced liveness and dependency health across all platform services (sanitized, no internal URLs).
 

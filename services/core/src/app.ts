@@ -175,7 +175,7 @@ export function buildApp(options: BuildAppOptions) {
     .use(createDocsPlugin({ path: DOCS_PATH, specUrl: SPEC_PATH, info: API_INFO }))
     .group('/v1/core', (group) =>
       group
-        .use(createUtilityModule(config, rateLimitMetrics))
+        .use(createUtilityModule())
         .use(
           createHealthModule(db, {
             readyCacheTtlMs: options.readyCacheTtlMs ?? (config.nodeEnv === 'test' ? 0 : 2_000),

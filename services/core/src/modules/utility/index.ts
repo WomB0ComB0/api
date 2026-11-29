@@ -1,17 +1,11 @@
 import { record } from '@elysiajs/opentelemetry';
 import { Elysia, status } from 'elysia';
 import pkg from '../../../package.json' with { type: 'json' };
-import type { AppConfig } from '../../config.js';
-import type { RateLimitMetricsTracker } from '../../plugins/rateLimit.js';
 import { UtilityModel } from './model.js';
 
 const APP_VERSION = pkg.version || '1.0.0';
 
-function toMB(bytes: number): number {
-  return Number((bytes / 1024 / 1024).toFixed(2));
-}
-
-export function createUtilityModule(config: AppConfig, rateLimitMetrics?: RateLimitMetricsTracker) {
+export function createUtilityModule() {
   return new Elysia({ name: 'core.utility' })
     .get(
       '',
@@ -33,31 +27,21 @@ export function createUtilityModule(config: AppConfig, rateLimitMetrics?: RateLi
     .head('', () => record('utility.root.head', () => status(200, undefined)), {
       detail: { tags: ['utility'], summary: 'Core API root HEAD probe' },
     })
+    // Public and unauthenticated, so it says only that the service answers and which version it
+    // runs. Deployment health checks use /health and /health/ready.
     .get(
       '/status',
       () =>
-        record('utility.status.get', () => {
-          const mem = process.memoryUsage();
-          return {
-            status: 'ok' as const,
-            service: 'core' as const,
-            version: APP_VERSION,
-            environment: config.nodeEnv,
-            uptime_seconds: Number(process.uptime().toFixed(2)),
-            memory_mb: {
-              rss: toMB(mem.rss),
-              heap_total: toMB(mem.heapTotal),
-              heap_used: toMB(mem.heapUsed),
-              external: toMB(mem.external),
-            },
-            ...(rateLimitMetrics ? { rate_limiter: rateLimitMetrics.snapshot() } : {}),
-          };
-        }),
+        record('utility.status.get', () => ({
+          status: 'ok' as const,
+          service: 'core' as const,
+          version: APP_VERSION,
+        })),
       {
         response: { 200: UtilityModel.statusResponse },
         detail: {
           tags: ['utility'],
-          summary: 'Runtime status (uptime, memory, version, environment)',
+          summary: 'Public service status (service and version)',
         },
       }
     )

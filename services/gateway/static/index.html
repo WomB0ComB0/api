@@ -181,7 +181,7 @@
           <div class="tile">
             <div class="steps">
               <div class="step">
-                <p class="step-label">Check runtime health &amp; Redis rate-limiter mode:</p>
+                <p class="step-label">Check that the core service is up and which version it runs:</p>
                 <pre class="code" tabindex="0"><code>curl -sS https://api.mikeodnis.dev/v1/core/status</code></pre>
               </div>
               <div class="step">
@@ -345,16 +345,11 @@ curl -sS -X POST https://api.mikeodnis.dev/v1/media/upload \
           if (el.classList.contains('status-pill')) el.setAttribute('aria-label', 'Status: ' + word + ' (opens in a new tab)');
         }
       };
-      const up = (s) => {
-        const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-        return d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm';
-      };
       fetch('/v1/core/status', { headers: { Accept: 'application/json' } })
         .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
         .then((d) => {
           if (d && d.status === 'ok') {
-            const mode = (d.rate_limiter && d.rate_limiter.store_mode) || 'active';
-            set('live', 'Live', 'limiter ' + mode + ' · core v' + (d.version || '1.0.0') + ' · up ' + up(d.uptime_seconds || 0));
+            set('live', 'Live', 'core v' + (d.version || '1.0.0'));
           } else {
             set('ongoing', 'Degraded', 'core ' + ((d && d.status) || 'unknown'));
           }
