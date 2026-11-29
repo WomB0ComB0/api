@@ -16,6 +16,13 @@ import {
   redactSpan,
 } from '../telemetry/redacting-exporter.js';
 
+/**
+ * A JWT-shaped string for the masking tests, assembled at runtime so that no token-shaped literal
+ * sits in the source (secret scanners flag those). It is not signed by any real key.
+ */
+const b64url = (text: string): string => Buffer.from(text).toString('base64url');
+const FAKE_JWT = [b64url('{"alg":"HS256"}'), b64url('{"sub":"user"}'), b64url('signature-secret')].join('.');
+
 type ExportResult = Parameters<Parameters<SpanExporter['export']>[1]>[0];
 
 /** Real SDK pipeline: tracer -> SimpleSpanProcessor -> RedactingSpanExporter -> in-memory exporter. */
@@ -228,7 +235,7 @@ describe('RedactingSpanExporter', () => {
   });
 
   test('masks credential-shaped values inside attributes that are otherwise kept', () => {
-    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlLXNlY3JldA';
+    const jwt = FAKE_JWT;
     expect(
       redactAttributes({
         'user_agent.original': `probe/1.0 (Bearer ua-bearer-secret)`,
@@ -243,7 +250,7 @@ describe('RedactingSpanExporter', () => {
   });
 
   test('masks URLs and tokens that are glued to a preceding word', () => {
-    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlLXNlY3JldA';
+    const jwt = FAKE_JWT;
     expect(maskCredentials('probe_https://u:glued-userinfo-secret@h.example.test/x?token=glued-query-secret')).toBe(
       'probe_https://h.example.test/x'
     );
@@ -262,7 +269,7 @@ describe('RedactingSpanExporter', () => {
   test('caps long string values and drops the word that crosses the limit', async () => {
     // The limit falls 30 characters into the last word.
     const filler = 'w '.repeat((MAX_STRING_VALUE_LENGTH - 30) / 2);
-    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlLXNlY3JldA';
+    const jwt = FAKE_JWT;
     const redacted = redactAttributes({
       // Cut just before the `@` that marks the userinfo, the URL would no longer look like it has any.
       'user_agent.original': `${filler}https://user:straddling-secret@h.example.test/x?q=straddling-query`,
