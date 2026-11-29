@@ -43,7 +43,7 @@ Created via `POST /v1/core/auth/api-keys` (Bearer JWT required) with up to 4 uni
 ### Media API (`/v1/media`)
 - `GET /v1/media/health`, `GET /v1/media/health/ready` (2s coalesced cache), `GET /v1/media/openapi.json`
 - `POST /v1/media/upload` — Multipart upload (`file`, `visibility=public|private`), max 100 MiB (SVG 2 MiB), magic-byte + SVG active-content verified -> returns `{ id, filename, key, url, visibility, size, mime_type, etag, sha256, created_at }`
-- `POST /v1/media/presign` — Generate direct-to-R2 presigned PUT URL targeting non-servable `staging/*` prefix (`{ filename, content_type, visibility }`)
+- `POST /v1/media/presign` — Generate direct-to-R2 presigned PUT URL targeting non-servable `staging/*` prefix (`{ filename, content_type, visibility, size }`). `size` is required: the file's exact byte length, signed into the URL, so the PUT must send exactly that `Content-Length` (any other length fails signature verification). Returns `{ upload_url, key, size, expires_at, required_headers }`, where `required_headers` holds the signed `Content-Type` and `Content-Length`
 - `POST /v1/media/assets/confirm` — Verify ETag-pinned staged object and atomically promote to live prefix (`{ key, filename, metadata }`)
 - `GET /v1/media/assets?limit=50&offset=0` — Paginated list of authenticated user's assets (`offset <= 10000`)
 - `GET /v1/media/assets/{id}`, `DELETE /v1/media/assets/{id}`
