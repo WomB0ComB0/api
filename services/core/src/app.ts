@@ -9,9 +9,36 @@ import { createAuthModule } from './modules/auth/index.js';
 import { createHealthModule } from './modules/health/index.js';
 import { createUsersModule } from './modules/users/index.js';
 import { createUtilityModule } from './modules/utility/index.js';
+import { createDocsPlugin } from './plugins/docs.js';
 import { createRequestLoggerPlugin } from './plugins/logger.js';
 import { createRateLimitPlugin, RateLimitMetricsTracker } from './plugins/rateLimit.js';
 import { createSecurityHeadersPlugin } from './plugins/security.js';
+
+const DOCS_PATH = '/v1/core/docs';
+// The docs page hands Scalar this root-relative URL as is. The plugin's own page dropped the leading
+// slash, so /v1/core/docs resolved it as /v1/core/v1/core/openapi.json.
+const SPEC_PATH = '/v1/core/openapi.json';
+
+const API_INFO = {
+  title: 'api.mikeodnis.dev — Core API',
+  version: pkg.version || '1.0.0',
+  description: [
+    'Core authentication, user management, and utility service for **api.mikeodnis.dev**.',
+    '',
+    '- Powered by **ElysiaJS** + **Bun** with end-to-end Eden Treaty type safety',
+    '- Unified HS256 JWTs with Hasura claims + scoped API keys (`mk_live_*`)',
+    '- Security headers, rate limiting, Server-Timing, and OpenTelemetry tracing',
+  ].join('\n'),
+  contact: {
+    name: 'Mike Odnis',
+    url: 'https://mikeodnis.dev',
+    email: 'admin@mikeodnis.dev',
+  },
+  license: {
+    name: 'Apache-2.0',
+    url: 'https://www.apache.org/licenses/LICENSE-2.0',
+  },
+};
 
 export interface BuildAppOptions {
   config: AppConfig;
@@ -102,38 +129,16 @@ export function buildApp(options: BuildAppOptions) {
     )
     .use(
       openapi({
-        path: '/v1/core/docs',
-        specPath: '/v1/core/openapi.json',
-        scalar: {
-          // @elysiajs/openapi strips the leading slash from specPath when passing it to Scalar,
-          // causing /v1/core/docs to resolve v1/core/openapi.json as /v1/core/v1/core/openapi.json.
-          url: '/v1/core/openapi.json',
-          theme: 'deepSpace',
-        },
+        path: DOCS_PATH,
+        specPath: SPEC_PATH,
+        // Spec only. The plugin's own page loads Scalar from a CDN with no way to add an integrity
+        // hash, so createDocsPlugin serves that page instead, with the bundle pinned.
+        provider: null,
         exclude: {
-          paths: ['/v1/core/docs', '/v1/core/openapi.json'],
+          paths: [DOCS_PATH, SPEC_PATH],
         },
         documentation: {
-          info: {
-            title: 'api.mikeodnis.dev — Core API',
-            version: pkg.version || '1.0.0',
-            description: [
-              'Core authentication, user management, and utility service for **api.mikeodnis.dev**.',
-              '',
-              '- Powered by **ElysiaJS** + **Bun** with end-to-end Eden Treaty type safety',
-              '- Unified HS256 JWTs with Hasura claims + scoped API keys (`mk_live_*`)',
-              '- Security headers, rate limiting, Server-Timing, and OpenTelemetry tracing',
-            ].join('\n'),
-            contact: {
-              name: 'Mike Odnis',
-              url: 'https://mikeodnis.dev',
-              email: 'admin@mikeodnis.dev',
-            },
-            license: {
-              name: 'Apache-2.0',
-              url: 'https://www.apache.org/licenses/LICENSE-2.0',
-            },
-          },
+          info: API_INFO,
           externalDocs: {
             description: 'CDN & Media Infrastructure (cdn.mikeodnis.dev)',
             url: 'https://cdn.mikeodnis.dev',
@@ -167,6 +172,7 @@ export function buildApp(options: BuildAppOptions) {
         },
       })
     )
+    .use(createDocsPlugin({ path: DOCS_PATH, specUrl: SPEC_PATH, info: API_INFO }))
     .group('/v1/core', (group) =>
       group
         .use(createUtilityModule(config, rateLimitMetrics))

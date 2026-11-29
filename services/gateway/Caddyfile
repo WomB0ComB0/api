@@ -166,11 +166,14 @@
 		file_server
 	}
 
+	# The Scalar bundle is pinned to one release. script-src allows that exact file and no other path
+	# on the CDN, and static/docs.html loads it with its integrity hash. services/core pins the same
+	# file for /v1/core/docs, so the version, the hash and both CSPs change together.
 	@docs path /docs /docs/
 	handle @docs {
 		header Content-Type "text/html; charset=utf-8"
 		header Cache-Control "public, max-age=300"
-		header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; connect-src 'self' https://api.mikeodnis.dev https://cdn.mikeodnis.dev https://cdn.jsdelivr.net; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.85.0/dist/browser/standalone.js; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: blob: https:; connect-src 'self' https://api.mikeodnis.dev https://cdn.mikeodnis.dev https://cdn.jsdelivr.net; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'"
 		rewrite * /docs.html
 		root * /srv/static
 		file_server
