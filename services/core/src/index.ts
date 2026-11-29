@@ -7,6 +7,7 @@ import { loadConfig, resolveOtelTracesUrl } from './config.js';
 import { createDatabase } from './db.js';
 import { createCoreLogger } from './plugins/logger.js';
 import { ensureSchema } from './schema.js';
+import { RedactingSpanExporter } from './telemetry/redacting-exporter.js';
 
 const config = loadConfig();
 const log = createCoreLogger(config.nodeEnv === 'production');
@@ -27,10 +28,14 @@ const server = config.otelEndpoint
       .use(
         opentelemetry({
           serviceName: config.otelServiceName,
-          traceExporter: new OTLPTraceExporter({
-            url: resolveOtelTracesUrl(config.otelEndpoint),
-            ...(config.otelHeaders ? { headers: config.otelHeaders } : {}),
-          }),
+          // The plugin records request headers, bodies, cookies and full URLs on its spans; the
+          // redacting wrapper strips credentials and personal data before anything is exported.
+          traceExporter: new RedactingSpanExporter(
+            new OTLPTraceExporter({
+              url: resolveOtelTracesUrl(config.otelEndpoint),
+              ...(config.otelHeaders ? { headers: config.otelHeaders } : {}),
+            })
+          ),
         })
       )
       .use(coreApp)
