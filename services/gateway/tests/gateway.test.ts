@@ -674,6 +674,30 @@ describe('Hasura routes refuse protocol upgrades', () => {
   }
 });
 
+// request_body answers 413 for a body over the route's cap before anything is proxied, so these
+// come back at once although the upstream is a closed port. The caps are 1KB on the health probe
+// and 256KB on GraphQL (Caddy's KB is 1000 bytes).
+const HASURA_OVERSIZED_BODIES: [string, number][] = [
+  ['/v1/links/healthz', 2 * 1024],
+  ['/v1/links/graphql', 300 * 1024],
+  ['/v1/links/v1/graphql', 300 * 1024],
+];
+
+describe('Hasura routes cap request bodies', () => {
+  for (const [path, size] of HASURA_OVERSIZED_BODIES) {
+    test(`POST ${path} with a ${size}-byte body is a bare 413`, async () => {
+      const response = await fetch(`${BASE_URL}${path}`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Accept-Encoding': 'identity', 'Content-Type': 'application/json' },
+        body: 'x'.repeat(size),
+      });
+      expectBareError(`POST ${path}`, response, 413, 'same-site');
+      expect(await response.text()).toBe('');
+    });
+  }
+});
+
 describe('site-wide headers', () => {
   const paths: [string, Record<string, string>?][] = [
     ['/', { Accept: BROWSER_ACCEPT }],

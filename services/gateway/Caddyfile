@@ -231,6 +231,10 @@
 
 	@links_health path /v1/links/healthz
 	handle @links_health {
+		# A health probe sends no body.
+		request_body {
+			max_size 1KB
+		}
 		rewrite * /healthz
 		reverse_proxy {$HASURA_UPSTREAM:hasura.railway.internal:8080} {
 			header_up -X-Hasura-Admin-Secret
