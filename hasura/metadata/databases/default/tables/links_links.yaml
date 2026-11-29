@@ -5,20 +5,23 @@ object_relationships:
   - name: user
     using:
       foreign_key_constraint_on: user_id
-array_relationships:
-  - name: clicks
-    using:
-      foreign_key_constraint_on:
-        column: link_id
-        table:
-          schema: links
-          name: clicks
+# Publishing (insert) and repointing (update) a link is limited to trusted accounts: the owner's
+# account must be active and its core.users.role must be in the `_in` list, which is admin only by
+# default. To trust another role, add it to that list in both permissions below. Owners outside the
+# list can still read and delete their own links. Hasura's built-in admin role skips these rules.
 insert_permissions:
   - role: user
     permission:
       check:
-        user_id:
-          _eq: X-Hasura-User-Id
+        _and:
+          - user_id:
+              _eq: X-Hasura-User-Id
+          - user:
+              is_active:
+                _eq: true
+              role:
+                _in:
+                  - admin
       set:
         user_id: X-Hasura-User-Id
       columns:
@@ -28,6 +31,9 @@ insert_permissions:
         - description
         - metadata
 select_permissions:
+  # Anonymous callers resolve one active link by its slug (the GetLinkBySlug operation): at most one
+  # row per request, only the fields that operation reads, no owner or click data, and no by-pk,
+  # aggregate or subscription root fields.
   - role: anonymous
     permission:
       columns:
@@ -37,11 +43,13 @@ select_permissions:
         - title
         - description
         - is_active
-        - created_at
       filter:
         is_active:
           _eq: true
-      limit: 100
+      limit: 1
+      query_root_fields:
+        - select
+      subscription_root_fields: []
   - role: user
     permission:
       columns:
@@ -69,8 +77,15 @@ update_permissions:
         - is_active
         - metadata
       filter:
-        user_id:
-          _eq: X-Hasura-User-Id
+        _and:
+          - user_id:
+              _eq: X-Hasura-User-Id
+          - user:
+              is_active:
+                _eq: true
+              role:
+                _in:
+                  - admin
       check:
         user_id:
           _eq: X-Hasura-User-Id

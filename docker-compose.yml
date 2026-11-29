@@ -119,6 +119,7 @@ services:
       HASURA_GRAPHQL_LOG_LEVEL: info
     volumes:
       - ./hasura/metadata:/hasura-metadata:ro
+      - ./hasura/migrations:/hasura-migrations:ro
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.hasura.rule=(Host(`api.mikeodnis.dev`) || Host(`localhost`) || Host(`127.0.0.1`)) && PathPrefix(`/v1/links`)"
