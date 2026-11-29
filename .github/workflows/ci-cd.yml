@@ -28,21 +28,126 @@ jobs:
     name: Detect Changed Services
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the base step lists this workflow's earlier runs
+    # When the base step can't find the last deployed commit, every service counts as changed, so
+    # the run tests, builds and deploys all of them.
     outputs:
-      core: ${{ steps.filter.outputs.core }}
-      media: ${{ steps.filter.outputs.media }}
-      health: ${{ steps.filter.outputs.health }}
-      gateway: ${{ steps.filter.outputs.gateway }}
-      hasura: ${{ steps.filter.outputs.hasura }}
-      infra: ${{ steps.filter.outputs.infra }}
+      core: ${{ steps.filter.outputs.core == 'true' || steps.base.outputs.all == 'true' }}
+      media: ${{ steps.filter.outputs.media == 'true' || steps.base.outputs.all == 'true' }}
+      health: ${{ steps.filter.outputs.health == 'true' || steps.base.outputs.all == 'true' }}
+      gateway: ${{ steps.filter.outputs.gateway == 'true' || steps.base.outputs.all == 'true' }}
+      hasura: ${{ steps.filter.outputs.hasura == 'true' || steps.base.outputs.all == 'true' }}
+      infra: ${{ steps.filter.outputs.infra == 'true' || steps.base.outputs.all == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The base step checks that the last deployed commit is an ancestor of this one, which
+          # needs the branch history. Pull requests get their changed files from the API.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
+
+      # Concurrency keeps one pending run per branch, so a push whose run was still pending when
+      # the next push arrived never runs. Comparing each push with its own "before" commit would
+      # then never deploy that push's changes. Deploy runs compare with the head commit of the last
+      # successful push or manual run on the branch instead, and deploy everything when that commit
+      # can't be found or isn't an ancestor of this one (unless it already contains this one).
+      # Runs after it that didn't succeed may still have deployed some services at their own head
+      # commit, so deploy everything as well when such a commit differs from this one in a file
+      # that the last successful one doesn't, as when a change those runs deployed is reverted.
+      - name: Find the last deployed commit
+        id: base
+        if: |
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RUN_ID: ${{ github.run_id }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          deploy_everything() {
+            echo "::warning::$1 Treating every service as changed."
+            echo "all=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # owner/repo/.github/workflows/ci-cd.yml@refs/heads/master -> ci-cd.yml
+          workflow_file="${WORKFLOW_REF%%@*}"
+          workflow_file="${workflow_file##*/}"
+
+          if ! runs=$(gh api --method GET "repos/${REPO}/actions/workflows/${workflow_file}/runs" \
+                -f branch="$BRANCH" -F per_page=100 -F exclude_pull_requests=true); then
+            deploy_everything "Could not list the earlier runs of this workflow."
+          fi
+          # The head commit of the newest successful run, then those of the runs after it that
+          # didn't succeed. Only finished push and manual runs count: pull request runs from a fork
+          # branch with the same name aren't deploys, and the run of a newer push may be waiting
+          # behind this one. The API lists the newest runs first.
+          if ! listed=$(jq -r --argjson run_id "$RUN_ID" '
+                [.workflow_runs[]
+                  | select(.event == "push" or .event == "workflow_dispatch")
+                  | select(.status == "completed" and .id != $run_id)] as $runs
+                | ([$runs[].conclusion] | index("success")) as $last
+                | if $last == null then empty
+                  else $runs[$last].head_sha, $runs[:$last][].head_sha end' <<<"$runs"); then
+            deploy_everything "Could not read the earlier runs of this workflow."
+          fi
+          if [ -z "$listed" ]; then
+            deploy_everything "No successful push or manual run in the last 100 runs on ${BRANCH}."
+          fi
+          mapfile -t heads <<<"$listed"
+          for sha in "${heads[@]}"; do
+            if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+              deploy_everything "An earlier run has an unexpected head commit."
+            fi
+            if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              deploy_everything "The head commit ${sha} of an earlier run is not in this clone."
+            fi
+          done
+          base="${heads[0]}"
+
+          if ! git merge-base --is-ancestor "$base" "$HEAD_SHA"; then
+            if ! git merge-base --is-ancestor "$HEAD_SHA" "$base"; then
+              deploy_everything "The last deployed commit ${base} is not an ancestor of ${HEAD_SHA}."
+            fi
+            # A re-run of an older run. Production already has this commit, so don't roll it back.
+            echo "::notice::${HEAD_SHA} is already part of the last deployed commit ${base}, so nothing counts as changed."
+            base="$HEAD_SHA"
+          else
+            if ! changed=$(git diff --name-only --no-renames "$base" "$HEAD_SHA"); then
+              deploy_everything "Could not compare ${base} with ${HEAD_SHA}."
+            fi
+            for sha in "${heads[@]:1}"; do
+              if ! git merge-base --is-ancestor "$sha" "$HEAD_SHA"; then
+                deploy_everything "A run since the last deploy that didn't succeed ran on ${sha}, which is not an ancestor of ${HEAD_SHA}."
+              fi
+              if ! since=$(git diff --name-only --no-renames "$sha" "$HEAD_SHA"); then
+                deploy_everything "Could not compare ${sha} with ${HEAD_SHA}."
+              fi
+              if [ -n "$(LC_ALL=C comm -23 <(LC_ALL=C sort -u <<<"$since") <(LC_ALL=C sort -u <<<"$changed"))" ]; then
+                deploy_everything "A run since the last deploy that didn't succeed ran on ${sha}, and files changed since then are back to how they were at ${base}."
+              fi
+            done
+          fi
+
+          echo "Detecting changes from the last deployed commit ${base} to ${HEAD_SHA}."
+          {
+            echo "sha=${base}"
+            echo "head=${HEAD_SHA}"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
+        if: steps.base.outputs.all != 'true'
         with:
+          # Both are empty outside deploy runs (pull requests, other branches), where paths-filter
+          # keeps its defaults.
+          base: ${{ steps.base.outputs.sha }}
+          ref: ${{ steps.base.outputs.head }}
           filters: |
             core:
               - 'services/core/**'
@@ -351,8 +456,12 @@ jobs:
   live-smoke-test:
     name: Post-Deploy Live Verification
     needs: [deploy-railway]
+    # The implicit success() also looks at the jobs before deploy-railway, and some of them are
+    # skipped on every partial deploy. Check the deploy's own result instead, so this still skips
+    # when the deploy failed or was skipped.
     if: |
-      success() &&
+      needs.deploy-railway.result == 'success' &&
+      !cancelled() &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -362,7 +471,7 @@ jobs:
           set -euo pipefail
           check_url() {
             local url="$1"
-            for attempt in 1 2 3 4 5; do
+            for _ in 1 2 3 4 5; do
               if curl -fsS --max-time 10 "$url" >/dev/null; then
                 return 0
               fi
