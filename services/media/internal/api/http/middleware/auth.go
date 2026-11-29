@@ -28,6 +28,21 @@ func isSafeUserID(s string) bool {
 	return true
 }
 
+// isSafeRole accepts short lowercase role names ([a-z][a-z0-9_-]{0,31}). The role is compared
+// against exact allowlists later, so anything else is treated as the default "user" role.
+func isSafeRole(s string) bool {
+	if s == "" || len(s) > 32 || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func JWTAuth(secret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,8 +94,8 @@ func JWTAuth(secret string) func(http.Handler) http.Handler {
 			}
 
 			role := "user"
-			if rawRole, ok := claims["role"].(string); ok && rawRole == "admin" {
-				role = "admin"
+			if rawRole, ok := claims["role"].(string); ok && isSafeRole(rawRole) {
+				role = rawRole
 			}
 
 			ctx := WithUser(r.Context(), userID, role)

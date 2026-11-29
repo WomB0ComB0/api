@@ -226,6 +226,20 @@ func (r *AssetRepository) ListByUser(ctx context.Context, userID string, limit, 
 	return assets, total, rows.Err()
 }
 
+func (r *AssetRepository) UsageByUser(ctx context.Context, userID string) (int, int64, error) {
+	const query = `
+		SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)::bigint
+		FROM media.assets
+		WHERE user_id = $1
+	`
+	var objects int
+	var bytes int64
+	if err := r.pool.QueryRow(ctx, query, userID).Scan(&objects, &bytes); err != nil {
+		return 0, 0, apperr.System("failed to read storage usage", err)
+	}
+	return objects, bytes, nil
+}
+
 func (r *AssetRepository) Delete(ctx context.Context, id string) error {
 	tag, err := r.pool.Exec(ctx, "DELETE FROM media.assets WHERE id = $1", id)
 	if err != nil {

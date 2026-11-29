@@ -41,12 +41,13 @@ func OpenAPISpec(w http.ResponseWriter, _ *http.Request) {
 			"/upload": map[string]any{
 				"post": map[string]any{
 					"tags":     []string{"media"},
-					"summary":  "Upload media asset (WSTG-BUSL-08/09 magic-byte + SVG verified)",
+					"summary":  "Upload media asset (WSTG-BUSL-08/09 magic-byte + SVG verified; trusted roles only by default)",
 					"security": []map[string][]string{{"bearerAuth": {}}},
 					"responses": map[string]any{
 						"201": map[string]any{"description": "Asset uploaded and persisted"},
 						"400": map[string]any{"description": "Invalid file, filename, or magic-byte/MIME mismatch"},
 						"401": map[string]any{"description": "Unauthorized"},
+						"403": map[string]any{"description": "Role not allowed to upload, public visibility not allowed for this role, or upload quota exceeded"},
 						"413": map[string]any{"description": "File exceeds maximum allowed size"},
 					},
 				},
@@ -82,6 +83,7 @@ func OpenAPISpec(w http.ResponseWriter, _ *http.Request) {
 					"responses": map[string]any{
 						"200": map[string]any{"description": "Presigned staging upload URL generated; required_headers lists the signed Content-Type and Content-Length"},
 						"400": map[string]any{"description": "Disallowed extension, MIME mismatch, or missing size"},
+						"403": map[string]any{"description": "Role not allowed to upload, public visibility not allowed for this role, or upload quota exceeded"},
 						"413": map[string]any{"description": "Declared size exceeds maximum allowed size"},
 					},
 				},
@@ -94,6 +96,7 @@ func OpenAPISpec(w http.ResponseWriter, _ *http.Request) {
 					"responses": map[string]any{
 						"201": map[string]any{"description": "Asset verified, promoted, and persisted"},
 						"400": map[string]any{"description": "Invalid signature, SVG active content, or metadata"},
+						"403": map[string]any{"description": "Role no longer allowed to upload or upload quota exceeded (staged object purged)"},
 						"404": map[string]any{"description": "Staged object not found in R2"},
 						"409": map[string]any{"description": "Upload already confirmed or object mutated during verification (ETag mismatch)"},
 						"413": map[string]any{"description": "Staged object exceeds maximum allowed size (purged)"},

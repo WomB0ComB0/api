@@ -41,6 +41,11 @@ func actorFromRequest(r *http.Request) media.Actor {
 }
 
 func (h *MediaHandler) Upload(w http.ResponseWriter, r *http.Request) {
+	// Refuse accounts that may not upload at all before parsing (and spooling) the multipart body.
+	if !h.factory.UploadPolicy().CanUpload(middleware.GetUserRole(r.Context())) {
+		writeAppError(w, apperr.Forbidden("uploads are restricted to trusted accounts"))
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes+(1<<20))
 	if err := r.ParseMultipartForm(multipartMemoryLimit); err != nil {
 		var maxBytesErr *http.MaxBytesError

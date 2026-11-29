@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ var configEnvKeys = []string{
 	"CLOUDFLARE_R2_ACCOUNT_ID", "R2_ACCOUNT_ID", "CLOUDFLARE_R2_ENDPOINT", "R2_ENDPOINT",
 	"CLOUDFLARE_R2_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "CLOUDFLARE_R2_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY",
 	"CLOUDFLARE_R2_BUCKET", "R2_BUCKET_NAME",
+	"MEDIA_TRUSTED_ROLES", "MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS",
+	"MEDIA_UNTRUSTED_QUOTA_OBJECTS", "MEDIA_UNTRUSTED_QUOTA_BYTES",
 }
 
 // clearConfigEnv blanks every variable Load reads; getEnv treats empty values as unset.
@@ -104,5 +107,46 @@ func TestStrictValidationRejectsDevAndWeakSecrets(t *testing.T) {
 	t.Setenv("CLOUDFLARE_R2_BUCKET", "")
 	if err := Load().Validate(); err == nil {
 		t.Fatalf("expected missing R2 bucket to be rejected outside development")
+	}
+}
+
+func TestUploadPolicySettings(t *testing.T) {
+	clearConfigEnv(t)
+	cfg := Load()
+	if !reflect.DeepEqual(cfg.TrustedUploadRoles, []string{"admin"}) {
+		t.Fatalf("expected admin-only trusted roles by default, got %v", cfg.TrustedUploadRoles)
+	}
+	if cfg.AllowUntrustedPrivateUploads {
+		t.Fatalf("untrusted uploads must be off by default")
+	}
+	if cfg.UntrustedQuotaObjects != defaultUntrustedQuotaObjects || cfg.UntrustedQuotaBytes != defaultUntrustedQuotaBytes {
+		t.Fatalf("unexpected default quotas: %d objects, %d bytes", cfg.UntrustedQuotaObjects, cfg.UntrustedQuotaBytes)
+	}
+
+	t.Setenv("MEDIA_TRUSTED_ROLES", " Admin, editor ,, ")
+	t.Setenv("MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS", "true")
+	t.Setenv("MEDIA_UNTRUSTED_QUOTA_OBJECTS", "5")
+	t.Setenv("MEDIA_UNTRUSTED_QUOTA_BYTES", "1048576")
+	cfg = Load()
+	if !reflect.DeepEqual(cfg.TrustedUploadRoles, []string{"admin", "editor"}) {
+		t.Fatalf("expected parsed trusted roles, got %v", cfg.TrustedUploadRoles)
+	}
+	if !cfg.AllowUntrustedPrivateUploads || cfg.UntrustedQuotaObjects != 5 || cfg.UntrustedQuotaBytes != 1<<20 {
+		t.Fatalf("unexpected upload policy settings: %+v", cfg)
+	}
+
+	t.Setenv("MEDIA_TRUSTED_ROLES", " , ")
+	t.Setenv("MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS", "yes-please")
+	t.Setenv("MEDIA_UNTRUSTED_QUOTA_OBJECTS", "0")
+	t.Setenv("MEDIA_UNTRUSTED_QUOTA_BYTES", "-5")
+	cfg = Load()
+	if !reflect.DeepEqual(cfg.TrustedUploadRoles, []string{"admin"}) {
+		t.Fatalf("blank trusted role list must fall back to admin, got %v", cfg.TrustedUploadRoles)
+	}
+	if cfg.AllowUntrustedPrivateUploads {
+		t.Fatalf("unparseable boolean must leave untrusted uploads off")
+	}
+	if cfg.UntrustedQuotaObjects != defaultUntrustedQuotaObjects || cfg.UntrustedQuotaBytes != defaultUntrustedQuotaBytes {
+		t.Fatalf("invalid quotas must fall back to defaults, got %d objects, %d bytes", cfg.UntrustedQuotaObjects, cfg.UntrustedQuotaBytes)
 	}
 }

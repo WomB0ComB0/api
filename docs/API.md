@@ -91,6 +91,7 @@ visibility: public | private
 
 - Enforces 100 MiB max size (2 MiB for SVG), magic-byte MIME verification (513 B sniff sentinel with strict UTF-8 & text/SVG validation), and SVG active-content sanitization/rejection.
 - Public assets are stored at `assets/<user_id>/<hash><ext>`; private assets are stored at `private/<user_id>/<hash><ext>`.
+- Uploads (direct, presign, and confirm) are limited to roles listed in `MEDIA_TRUSTED_ROLES` (default `admin`); other accounts get `403`. With `MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS=true`, other accounts may upload `private` assets only, within a per-account quota (`MEDIA_UNTRUSTED_QUOTA_OBJECTS`, `MEDIA_UNTRUSTED_QUOTA_BYTES`).
 
 **Response (`201 Created`):**
 ```json

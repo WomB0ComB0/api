@@ -178,6 +178,18 @@ func (m *memRepo) ListByUser(_ context.Context, userID string, limit, offset int
 	return all[offset:end], total, nil
 }
 
+func (m *memRepo) UsageByUser(_ context.Context, userID string) (int, int64, error) {
+	m.queries++
+	objects, used := 0, int64(0)
+	for _, a := range m.assets {
+		if a.UserID == userID {
+			objects++
+			used += a.SizeBytes
+		}
+	}
+	return objects, used, nil
+}
+
 func (m *memRepo) Delete(_ context.Context, id string) error {
 	m.queries++
 	if _, ok := m.assets[id]; !ok {
@@ -209,7 +221,8 @@ func TestApplicationUseCasesAndDomainEvents(t *testing.T) {
 
 	factory := application.NewFactory(store, repo, nil, nil, bus, "https://cdn.mikeodnis.dev", 10<<20)
 
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	// Uploads are limited to trusted roles (admin by default); u2 is an ordinary account.
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 	u2 := media.Actor{UserID: uuid.NewString(), Role: "user"}
 
 	// Upload public asset
@@ -253,7 +266,7 @@ func TestListAssetsIsNPlusOneFree(t *testing.T) {
 	repo := &memRepo{assets: map[string]*model.Asset{}}
 	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
 
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 	ids := make([]string, 0, 20)
 	for i := 0; i < 20; i++ {
 		out, err := factory.Upload().Execute(context.Background(), media.UploadInput{
@@ -296,7 +309,7 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 	store := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
 	repo := &memRepo{assets: map[string]*model.Asset{}}
 	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 1024)
-	u1 := media.Actor{UserID: uuid.NewString(), Role: "user"}
+	u1 := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 
 	// 1. Late-body SVG <script> past byte 512 must be rejected before R2 PutObject
 	padding := strings.Repeat(" ", 600)
@@ -507,8 +520,9 @@ func TestUploadAndConfirmSecurityEnforcement(t *testing.T) {
 	// 9. Nemesis Round 7: SignURL must reject query-injected / empty-leaf keys for both user and admin
 	signer := &stubSigner{}
 	signFactory := application.NewFactory(store, repo, signer, nil, nil, "https://cdn.mikeodnis.dev", 1024)
+	plainUser := media.Actor{UserID: uuid.NewString(), Role: "user"}
 	admin := media.Actor{UserID: uuid.NewString(), Role: "admin"}
-	for _, actor := range []media.Actor{u1, admin} {
+	for _, actor := range []media.Actor{plainUser, admin} {
 		for _, badKey := range []string{
 			"private/" + actor.UserID + "/",
 			"private/" + actor.UserID + "/doc.pdf?exp=9999999999",

@@ -24,12 +24,23 @@ type Config struct {
 	CORSOrigins        []string
 	MaxUploadBytes     int64
 	OtelEndpoint       string
+
+	// Upload policy: roles in TrustedUploadRoles may upload public and private assets without a quota.
+	// Everyone else is denied unless AllowUntrustedPrivateUploads is set, in which case they may store
+	// private assets only, up to UntrustedQuotaObjects objects and UntrustedQuotaBytes bytes.
+	TrustedUploadRoles           []string
+	AllowUntrustedPrivateUploads bool
+	UntrustedQuotaObjects        int
+	UntrustedQuotaBytes          int64
 }
 
 const (
-	defaultDevJWTSecret     = "development-jwt-secret-change-me-32chars!"
-	defaultDevSigningSecret = "development-signing-secret-change-me-32b!"
-	defaultMaxUploadBytes   = 100 * 1024 * 1024 // 100MB
+	defaultDevJWTSecret          = "development-jwt-secret-change-me-32chars!"
+	defaultDevSigningSecret      = "development-signing-secret-change-me-32b!"
+	defaultMaxUploadBytes        = 100 * 1024 * 1024 // 100MB
+	defaultTrustedUploadRole     = "admin"
+	defaultUntrustedQuotaObjects = 50
+	defaultUntrustedQuotaBytes   = 100 * 1024 * 1024 // 100MB
 
 	// EnvProduction is assumed when GO_ENV is unset, so a missing variable never enables dev defaults.
 	EnvProduction  = "production"
@@ -58,12 +69,7 @@ func Load() *Config {
 		r2Endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", accountID)
 	}
 
-	maxUpload := int64(defaultMaxUploadBytes)
-	if raw := os.Getenv("MAX_UPLOAD_BYTES"); raw != "" {
-		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
-			maxUpload = parsed
-		}
-	}
+	maxUpload := getPositiveInt64("MAX_UPLOAD_BYTES", defaultMaxUploadBytes)
 
 	origins := parseOrigins(os.Getenv("CORS_ORIGINS"), env)
 
@@ -84,6 +90,11 @@ func Load() *Config {
 		CORSOrigins:        origins,
 		MaxUploadBytes:     maxUpload,
 		OtelEndpoint:       getEnv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+
+		TrustedUploadRoles:           parseRoles(os.Getenv("MEDIA_TRUSTED_ROLES")),
+		AllowUntrustedPrivateUploads: getBool("MEDIA_ALLOW_UNTRUSTED_PRIVATE_UPLOADS"),
+		UntrustedQuotaObjects:        int(getPositiveInt64("MEDIA_UNTRUSTED_QUOTA_OBJECTS", defaultUntrustedQuotaObjects)),
+		UntrustedQuotaBytes:          getPositiveInt64("MEDIA_UNTRUSTED_QUOTA_BYTES", defaultUntrustedQuotaBytes),
 	}
 }
 
@@ -137,6 +148,35 @@ func parseOrigins(raw, env string) []string {
 		origins = append(origins, "http://localhost:3000", "http://localhost:8080", "http://localhost")
 	}
 	return origins
+}
+
+// parseRoles reads a comma-separated role allowlist. An empty or blank list falls back to the
+// default so the admin role keeps working when the variable is unset or cleared by mistake.
+func parseRoles(raw string) []string {
+	out := make([]string, 0, 4)
+	for _, p := range strings.Split(raw, ",") {
+		if role := strings.ToLower(strings.TrimSpace(p)); role != "" {
+			out = append(out, role)
+		}
+	}
+	if len(out) == 0 {
+		return []string{defaultTrustedUploadRole}
+	}
+	return out
+}
+
+func getPositiveInt64(key string, defaultValue int64) int64 {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func getBool(key string) bool {
+	parsed, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(key)))
+	return err == nil && parsed
 }
 
 func getEnv(key, defaultValue string) string {

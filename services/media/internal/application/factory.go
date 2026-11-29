@@ -15,6 +15,7 @@ type Factory struct {
 	bus            event.EventBus
 	cdnBaseURL     string
 	maxUploadBytes int64
+	uploadPolicy   media.UploadPolicy
 }
 
 func NewFactory(
@@ -37,19 +38,31 @@ func NewFactory(
 		bus:            bus,
 		cdnBaseURL:     cdnBaseURL,
 		maxUploadBytes: maxUploadBytes,
+		uploadPolicy:   media.DefaultUploadPolicy(),
 	}
 }
 
+// WithUploadPolicy returns a copy of the factory whose upload use cases apply policy.
+// Without it, only the admin role may upload (media.DefaultUploadPolicy).
+func (f *Factory) WithUploadPolicy(policy media.UploadPolicy) *Factory {
+	cp := *f
+	cp.uploadPolicy = policy.Normalized()
+	return &cp
+}
+
+// UploadPolicy returns the policy the upload use cases apply.
+func (f *Factory) UploadPolicy() media.UploadPolicy { return f.uploadPolicy }
+
 func (f *Factory) Upload() *media.UploadUseCase {
-	return media.NewUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes)
+	return media.NewUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy)
 }
 
 func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
-	return media.NewPresignUploadUseCase(f.store, f.cdnBaseURL, f.maxUploadBytes)
+	return media.NewPresignUploadUseCase(f.store, f.repo, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy)
 }
 
 func (f *Factory) ConfirmUpload() *media.ConfirmUploadUseCase {
-	return media.NewConfirmUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes)
+	return media.NewConfirmUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy)
 }
 
 func (f *Factory) GetAsset() *media.GetAssetUseCase {
