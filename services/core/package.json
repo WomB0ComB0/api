@@ -21,19 +21,19 @@
     "@elysiajs/openapi": "^1.4.17",
     "@elysiajs/opentelemetry": "^1.4.11",
     "@elysiajs/server-timing": "^1.4.1",
-    "@opentelemetry/exporter-trace-otlp-http": "^0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
     "@resq-systems/dsa": "^3.0.0",
     "@resq-systems/logger": "^0.3.0",
     "@resq-systems/security": "^3.0.2",
     "@resq-systems/types": "^0.2.0",
-    "effect": "^4.0.0",
+    "effect": "^4.2.1",
     "elysia": "^1.4.32",
     "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@elysiajs/eden": "^1.4.9",
-    "@opentelemetry/sdk-trace": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.2",
     "@types/bun": "^1.4.5",
     "@types/pg": "^8.23.1",
     "typescript": "^7.0.2"
