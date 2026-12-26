@@ -11,7 +11,7 @@ Production polyglot API platform hosted end-to-end on **Railway (US East)** alon
 | :--- | :--- | :--- | :--- |
 | **Gateway** | `api.mikeodnis.dev` & `cdn.mikeodnis.dev` | **Caddy 2.11** | TLS termination, `zstd`/`gzip`, `trusted_proxies_strict` private-mesh IP resolution, fail-closed Hasura allowlist (`256KB` GraphQL cap, strips `X-Hasura-Admin-Secret`/`X-Hasura-Access-Key`), authenticated `X-Gateway-Client-IP` handoff to `cdn-worker`, HSTS preload, CORP, upstream keepalive pools (`64`/`32`), `3s` rolling-restart retry (`lb_try_duration`), static **Live Console** portal (`/`), unified **Scalar OpenAPI Docs** (`/docs`), **LLM/AEO & RFC 9116 discovery**, and **Wolf-Mark icons + OpenGraph cards** |
 | **Core Service** | `/v1/core/*` | **Bun 1.4 + Elysia** + [`@resq-systems/*`](https://github.com/resq-software/npm) | Feature modules, named auth/admin macros, Argon2id + HS256 Hasura JWTs (`exp` required), 1-CTE refresh rotation, scoped `mk_live_*` API keys (scope enforcement + JWT-only key/account/admin management), **distributed Upstash Redis Lua + LRU fallback sliding-window rate limiter** (IP-only `auth`, dual IP+key protection, right-to-left XFF extraction, IETF `RateLimit-*` headers), `onRequest` security headers + `no-store`, 2s coalesced `/health/ready`, CWE-117 log sanitization, Trojan Source bidi protection, OpenAPI 3.1 + Scalar UI |
-| **Media Service** | `/v1/media/*` | **Go 1.26.11 (Hexagonal + DDD)** | `chi/v5`, `pgx/v5`, AWS S3 SDK v2 (HTTP/2 + retries), Cloudflare R2 (`assets/`, `private/`, quarantined `staging/*`), WSTG-BUSL-08/09 3-way magic-byte + full-document SVG XSS/XXE verification, ETag-pinned atomic `CopyObject` staging promotion (single-use `409`), **outer IP + post-JWT per-user cost-tiered sliding-window rate limiter** (`20/min` writes incl. `confirm` & `DELETE`), 2s coalesced `/health/ready`, HMAC-SHA256 private CDN signing, domain event bus, AST boundary enforcement |
+| **Media Service** | `/v1/media/*` | **Go 1.26.12 (Hexagonal + DDD)** | `chi/v5`, `pgx/v5`, AWS S3 SDK v2 (HTTP/2 + retries), Cloudflare R2 (`assets/`, `private/`, quarantined `staging/*`), WSTG-BUSL-08/09 3-way magic-byte + full-document SVG XSS/XXE verification, ETag-pinned atomic `CopyObject` staging promotion (single-use `409`), **outer IP + post-JWT per-user cost-tiered sliding-window rate limiter** (`20/min` writes incl. `confirm` & `DELETE`), 2s coalesced `/health/ready`, HMAC-SHA256 private CDN signing, domain event bus, AST boundary enforcement |
 | **Links Service** | `/v1/links/graphql` & `/v1/links/v1/graphql` | **Hasura GraphQL Engine** | Baked v3 migrations + metadata (`cli-migrations-v3`), JWT role/row permissions, publishing limited to trusted (admin) accounts, anonymous exact-slug lookups (`limit: 1`), allow-list on by default, DB checks on target URLs/slugs/sizes + per-account link quota, single-query lateral-join compilation, admin/metadata/SQL/console routes blocked at Caddy |
 | **Health Aggregator** | `/health` | **Python 3.12 (stdlib)** | Zero-dependency dual-stack IPv6/IPv4 server, shared thread pool, 2s coalesced probe cache, bounded 64 KiB upstream drain, 10s socket timeout, sanitized errors with zero internal URL leakage, `GET`/`HEAD` support, graceful `SIGTERM` |
 | **Database** | Internal (`*.railway.internal`) | **PostgreSQL 18** | Multi-schema (`core`, `media`, `links`), auto-idempotent bootstrap, composite pagination indexes |
@@ -180,7 +180,7 @@ flowchart LR
 
         subgraph ParallelTests["Parallel Verification"]
             TC["test-core\nBun typecheck · test · compile · OpenAPI"]
-            TM["test-media\nGo 1.26.11 vet · -race · AST boundary"]
+            TM["test-media\nGo 1.26.12 vet · -race · AST boundary"]
             TH["test-health\nPython unittest · cache & HEAD tests"]
             TI["validate-infra\nCompose dev+prod · Caddyfile validate"]
             TG["test-gateway\nbuilt Caddy image · served routes & headers"]
@@ -219,7 +219,7 @@ Pushing an annotated SemVer tag (`vX.Y.Z`) or triggering `workflow_dispatch` run
 
 *Interactive standalone diagram: [`docs/diagrams/security-trust-boundaries.html`](./docs/diagrams/security-trust-boundaries.html)*
 
-- **Zero known CVEs**: Enforced on every push & weekly via `bun audit --audit-level=high` (`core-service`) and `govulncheck ./...` (`media-service`, Go `1.26.11`), plus `zizmor` GitHub Actions supply-chain hardening and strict `--frozen-lockfile` Docker builds.
+- **Zero known CVEs**: Enforced on every push & weekly via `bun audit --audit-level=high` (`core-service`) and `govulncheck ./...` (`media-service`, Go `1.26.12`), plus `zizmor` GitHub Actions supply-chain hardening and strict `--frozen-lockfile` Docker builds.
 - **Distributed Rate Limiting (IETF `RateLimit-*` + `Retry-After`)**:
   - `core-service`: Multi-policy router (`auth` `10/60s` always keyed by non-spoofable right-to-left XFF client IP; `auth-keys` `20/60s` keyed by verified JWT/IP; `write` `30/60s` and `read` `100/60s` using verified HS256 JWT or dual outer-IP + `apikey:<sha256-16>` keying to block fake-key floods; health/OpenAPI exempt), atomic 1-RTT Upstash Redis Lua sliding-window counter (`250ms` timeout + circuit breaker) with bounded LRU weighted sliding-window fallback.
   - `media-service`: Bounded weighted sliding-window limiter with outer IP ceiling (`120/60s`, fail-closed private-mesh XFF) plus post-JWT per-user cost tiers (`20/60s` on `POST /upload`, `/presign`, `/assets/confirm`, `/purge`, and `DELETE /assets/{id}`; `100/60s` on reads/sign; health/OpenAPI exempt).
@@ -287,7 +287,7 @@ Pushing an annotated SemVer tag (`vX.Y.Z`) or triggering `workflow_dispatch` run
 ## Quick Start & Observability
 
 ### Prerequisites
-- [Bun](https://bun.sh/) `1.4+`, [Go](https://go.dev/) `1.26.11+`, Python `3.12+`
+- [Bun](https://bun.sh/) `1.4+`, [Go](https://go.dev/) `1.26.12+`, Python `3.12+`
 - [Docker](https://docs.docker.com/) + Compose v2 (for local full-stack)
 
 ```bash
