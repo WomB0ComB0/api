@@ -213,22 +213,25 @@ class LocalSlidingWindowStore {
     windowMs: number,
     nowMs: number
   ): { allowed: boolean; remaining: number; resetAtMs: number } {
-    const windowStart = Math.floor(nowMs / windowMs) * windowMs;
-    const resetAtMs = windowStart + windowMs;
+    const requestedWindowStart = Math.floor(nowMs / windowMs) * windowMs;
 
     const existing = this.buckets.get(key);
     let bucket: LocalWindowBucket;
     if (!existing) {
-      bucket = { windowStart, prevCount: 0, currCount: 0 };
-    } else if (existing.windowStart === windowStart) {
+      bucket = { windowStart: requestedWindowStart, prevCount: 0, currCount: 0 };
+    } else if (requestedWindowStart <= existing.windowStart) {
+      // Never regress backwards in time: a stale pre-await timestamp from an earlier window
+      // must keep the newer window intact rather than wiping its counts.
       bucket = existing;
-    } else if (existing.windowStart === windowStart - windowMs) {
-      bucket = { windowStart, prevCount: existing.currCount, currCount: 0 };
+    } else if (existing.windowStart === requestedWindowStart - windowMs) {
+      bucket = { windowStart: requestedWindowStart, prevCount: existing.currCount, currCount: 0 };
     } else {
-      bucket = { windowStart, prevCount: 0, currCount: 0 };
+      bucket = { windowStart: requestedWindowStart, prevCount: 0, currCount: 0 };
     }
 
-    const elapsed = Math.max(0, nowMs - windowStart);
+    const effectiveNowMs = Math.max(nowMs, bucket.windowStart);
+    const resetAtMs = bucket.windowStart + windowMs;
+    const elapsed = Math.max(0, effectiveNowMs - bucket.windowStart);
     const weight = Math.max(0, 1 - elapsed / windowMs);
     const est = bucket.prevCount * weight + bucket.currCount;
 
@@ -569,6 +572,7 @@ export function createRateLimitPlugin(options: RateLimitOptions) {
         resetAtMs = res.resetAtMs;
         consecutiveFailures = 0;
       } catch (err: unknown) {
+        const fallbackNow = nowFn();
         const errName = err instanceof Error ? err.name : '';
         if (errName === 'TimeoutError' || errName === 'AbortError') {
           storeTimeout = true;
@@ -577,13 +581,14 @@ export function createRateLimitPlugin(options: RateLimitOptions) {
         }
         consecutiveFailures += 1;
         if (consecutiveFailures >= circuitFailureThreshold) {
-          circuitOpenUntil = nowMs + circuitCooldownMs;
-          circuitOpened = true;
+          const alreadyOpen = fallbackNow < circuitOpenUntil;
+          circuitOpenUntil = Math.max(circuitOpenUntil, fallbackNow + circuitCooldownMs);
+          circuitOpened = !alreadyOpen;
         }
-        // Fail safely to bounded in-process sliding-window fallback
+        // Fail safely to bounded in-process sliding-window fallback using fresh post-await clock
         usedFallback = true;
         limit = policy.localFallbackLimit;
-        const local = localStore.consume(key, limit, policy.windowMs, nowMs);
+        const local = localStore.consume(key, limit, policy.windowMs, fallbackNow);
         allowed = local.allowed;
         remaining = local.remaining;
         resetAtMs = local.resetAtMs;

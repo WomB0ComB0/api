@@ -496,4 +496,58 @@ describe('Auth rate-limit policy for every spelling the router dispatches to an 
     expect(blocked.status).toBe(429);
     expect(await policyOf(blocked)).toBe('write');
   });
+
+  test('does not allow a Window-0 Redis failure to wipe Window-1 local fallback limits (TLA-ts regression)', async () => {
+    let clock = 59_500; // near end of Window 0 ([0, 60_000))
+    let rejectSlow!: (err: Error) => void;
+    let calls = 0;
+
+    const flakyStore: DistributedStore = {
+      consume() {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((_, reject) => {
+            rejectSlow = reject;
+          });
+        }
+        return Promise.reject(new Error('redis down'));
+      },
+    };
+
+    const app = new Elysia()
+      .use(
+        createRateLimitPlugin({
+          max: 10,
+          authMax: 4, // localFallbackLimit = ceil(4 / 2) = 2
+          windowMs: 60_000,
+          distributedStore: flakyStore,
+          circuitFailureThreshold: 1,
+          circuitCooldownMs: 30_000,
+          now: () => clock,
+        })
+      )
+      .post('/v1/core/auth/login', () => ({ ok: true }));
+
+    const req = () =>
+      new Request('http://localhost/v1/core/auth/login', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '203.0.113.77' },
+      });
+
+    // Request 1 starts in Window 0 and stalls on Redis
+    const slowRes = app.handle(req());
+
+    // Clock advances into Window 1; circuit trips and local fallback fills Window 1 to limit=2
+    clock = 61_000;
+    expect((await app.handle(req())).status).toBe(200);
+    expect((await app.handle(req())).status).toBe(200);
+    expect((await app.handle(req())).status).toBe(429);
+
+    // Request 1 now errors in Window 1 and falls back: must NOT wipe Window 1's bucket!
+    rejectSlow(new Error('redis timed out'));
+    expect((await slowRes).status).toBe(429);
+
+    // Window 1 must remain strictly rate-limited
+    expect((await app.handle(req())).status).toBe(429);
+  });
 });
