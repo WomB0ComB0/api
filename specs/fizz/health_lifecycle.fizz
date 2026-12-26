@@ -1,0 +1,56 @@
+# FizzBee formal model of Python `services/health/main.py`
+# (`_UpstreamTarget` + `_CoalescedHealthCache` probe/close lifecycle, post-fix).
+#
+# Post-fix:
+#   - `_UpstreamTarget.close()` sets `_closed = True` under `_lock` and closes `_conn`.
+#   - `_UpstreamTarget.probe()` checks `if self._closed:` under `_lock` before connecting.
+#   - `_UpstreamTarget._connect()` closes `conn` if `setsockopt` raises.
+#   - `_CoalescedHealthCache.close()` sets `_closed = True` under `_lock` and closes targets.
+#
+# Safety invariants:
+#   1. NoOpenSocketAfterShutdown: Once `close()` has completed and all probes have finished,
+#      zero open sockets (`open_sockets == 0`) remain leaked.
+#   2. BoundedOpenSockets: `open_sockets` never exceeds 1.
+
+always assertion NoOpenSocketAfterShutdown:
+    if shutdown_done and probe_phase != "probing":
+        return open_sockets == 0
+    return True
+
+always assertion BoundedOpenSockets:
+    return open_sockets <= 1
+
+action Init:
+    closed = False
+    shutdown_done = False
+    has_cached_conn = False
+    open_sockets = 0
+    probe_phase = "idle"
+
+atomic action StartProbe:
+    if probe_phase == "idle":
+        probe_phase = "waiting_lock"
+
+atomic action ShutdownClose:
+    if not shutdown_done:
+        closed = True
+        if has_cached_conn:
+            has_cached_conn = False
+            open_sockets = open_sockets - 1
+        shutdown_done = True
+
+atomic action ProbeConnectAndFinish:
+    if probe_phase == "waiting_lock":
+        if not closed:
+            if not has_cached_conn:
+                open_sockets = open_sockets + 1
+                has_cached_conn = True
+        probe_phase = "done"
+
+atomic action ProbeConnectSetsockoptFails:
+    if probe_phase == "waiting_lock" and not has_cached_conn:
+        if not closed:
+            # Post-fix: conn.connect() opens socket, setsockopt fails, except closes conn
+            open_sockets = open_sockets + 1
+            open_sockets = open_sockets - 1
+        probe_phase = "done"

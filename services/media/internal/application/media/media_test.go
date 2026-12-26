@@ -780,3 +780,94 @@ func (l *lockedRepo) UsageByUser(ctx context.Context, userID string) (int, int64
 }
 func (l *lockedRepo) HealthCheck(ctx context.Context) error { return nil }
 func (l *lockedRepo) Close()                                {}
+
+type failingPutStore struct {
+	*memStore
+	mu      *sync.Mutex
+	failPut bool
+}
+
+func (f *failingPutStore) PutObject(ctx context.Context, key string, body io.Reader, ct string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failPut {
+		return "", errors.New("r2 put failed")
+	}
+	return f.memStore.PutObject(ctx, key, body, ct)
+}
+
+func (f *failingPutStore) DeleteObject(ctx context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.memStore.DeleteObject(ctx, key)
+}
+
+func (f *failingPutStore) HeadObject(ctx context.Context, key string) (*port.ObjectMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.memStore.HeadObject(ctx, key)
+}
+
+func TestConcurrentIdenticalUploadNeverDeletesCommittedR2Object(t *testing.T) {
+	var mu sync.Mutex
+	baseStore := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+	store := &failingPutStore{memStore: baseStore, mu: &mu}
+	baseRepo := &memRepo{assets: map[string]*model.Asset{}}
+	repo := &lockedRepo{mu: &mu, inner: baseRepo}
+
+	uc := media.NewUploadUseCase(store, repo, nil, event.NoopEventBus{}, "https://cdn.mikeodnis.dev", 10<<20, media.UploadPolicy{})
+	actor := media.Actor{UserID: uuid.NewString(), Role: "admin"}
+	png := []byte("\x89PNG\r\n\x1a\nsame-content-addressed-payload")
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	dtos := make([]*media.AssetDTO, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			dtos[idx], errs[idx] = uc.Execute(context.Background(), media.UploadInput{
+				Actor:    actor,
+				Filename: "dup.png",
+				File:     bytes.NewReader(png),
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	var successes, conflicts int
+	var winnerKey string
+	for i := 0; i < 2; i++ {
+		if errs[i] == nil {
+			successes++
+			winnerKey = dtos[i].Key
+		} else if apperr.IsType(errs[i], apperr.TypeConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected upload error[%d]: %v", i, errs[i])
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("expected 1 success and 1 conflict, got %d successes and %d conflicts", successes, conflicts)
+	}
+	if _, ok := baseStore.objects[winnerKey]; !ok {
+		t.Fatalf("winning upload's R2 object %s was deleted by concurrent duplicate upload", winnerKey)
+	}
+	if len(baseRepo.assets) != 1 {
+		t.Fatalf("expected exactly 1 DB asset row, got %d", len(baseRepo.assets))
+	}
+
+	// Verify PutObject failure rolls back the claimed DB row cleanly
+	store.failPut = true
+	_, err := uc.Execute(context.Background(), media.UploadInput{
+		Actor:    actor,
+		Filename: "rollback.png",
+		File:     bytes.NewReader([]byte("\x89PNG\r\n\x1a\ndifferent-payload-for-rollback")),
+	})
+	if err == nil {
+		t.Fatalf("expected PutObject failure to return error")
+	}
+	if len(baseRepo.assets) != 1 {
+		t.Fatalf("expected DB row rollback on PutObject failure, got %d rows", len(baseRepo.assets))
+	}
+}

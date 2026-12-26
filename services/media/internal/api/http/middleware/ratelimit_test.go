@@ -105,3 +105,33 @@ func TestRateLimitMiddlewareEmitsStandardHeadersAndPerUserIsolation(t *testing.T
 		t.Fatalf("expected 200 for exempt health endpoint, got %d", health.Code)
 	}
 }
+
+func TestSlidingWindowLimiterDoesNotRegressOnBackwardClockStep(t *testing.T) {
+	limiter := NewSlidingWindowLimiter(100)
+	current := time.UnixMilli(20_000) // Window 1: [20s, 30s)
+	limiter.now = func() time.Time { return current }
+	policy := RateLimitPolicy{Name: "upload", Limit: 2, Window: 10 * time.Second}
+
+	// Exhaust Window 1's quota completely
+	for i := 0; i < 2; i++ {
+		if ok, _, _ := limiter.Allow("upload:user:1", policy); !ok {
+			t.Fatalf("expected Window-1 request %d to be allowed", i+1)
+		}
+	}
+	if ok, _, _ := limiter.Allow("upload:user:1", policy); ok {
+		t.Fatalf("expected 3rd Window-1 request to be blocked")
+	}
+
+	// Simulate an NTP wall-clock rollback back into Window 0 (or a stale timestamp).
+	// Bucket window MUST NOT regress and MUST NOT wipe Window 1's counter.
+	current = time.UnixMilli(19_500)
+	if ok, _, _ := limiter.Allow("upload:user:1", policy); ok {
+		t.Fatalf("expected request during backward clock step to remain blocked")
+	}
+
+	// Returning to Window 1 must STILL enforce the exhausted limit (not reset to 0).
+	current = time.UnixMilli(20_500)
+	if ok, _, _ := limiter.Allow("upload:user:1", policy); ok {
+		t.Fatalf("expected Window-1 limit to remain enforced after backward clock step")
+	}
+}

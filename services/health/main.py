@@ -100,7 +100,7 @@ def _sanitize_probe_error(exc: Exception) -> str:
 class _UpstreamTarget:
     """Slotted, pre-parsed upstream endpoint avoiding per-probe URL parsing & dict overhead."""
 
-    __slots__ = ("name", "url", "scheme", "host", "port", "path", "_lock", "_conn")
+    __slots__ = ("name", "url", "scheme", "host", "port", "path", "_lock", "_conn", "_closed")
 
     name: str
     url: str
@@ -110,6 +110,7 @@ class _UpstreamTarget:
     path: str
     _lock: threading.Lock
     _conn: http.client.HTTPConnection | None
+    _closed: bool
 
     def __init__(self, name: str, url: str) -> None:
         parsed = urlsplit(url)
@@ -123,6 +124,7 @@ class _UpstreamTarget:
             self.path = f"{self.path}?{parsed.query}"
         self._lock = threading.Lock()
         self._conn = None
+        self._closed = False
 
     def _connect(self, timeout: float) -> http.client.HTTPConnection:
         conn: http.client.HTTPConnection
@@ -132,10 +134,14 @@ class _UpstreamTarget:
             )
         else:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-        conn.connect()
-        if conn.sock is not None:
-            # Eliminate Nagle 40ms delayed-ACK stalls on upstream probe sockets
-            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            conn.connect()
+            if conn.sock is not None:
+                # Eliminate Nagle 40ms delayed-ACK stalls on upstream probe sockets
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     def _close_conn(self) -> None:
@@ -149,6 +155,13 @@ class _UpstreamTarget:
     def probe(self, timeout: float = 3.0) -> ServiceHealthResult:
         start = time.monotonic()
         with self._lock:
+            if self._closed:
+                return {
+                    "service": self.name,
+                    "status": "unhealthy",
+                    "latency_ms": 0.0,
+                    "error": "shutting down",
+                }
             for attempt in range(2):
                 conn = self._conn
                 reused_conn = conn is not None
@@ -158,6 +171,8 @@ class _UpstreamTarget:
                         self._conn = conn
                     else:
                         conn.timeout = timeout
+                        if conn.sock is not None:
+                            conn.sock.settimeout(timeout)
                     conn.request("GET", self.path, headers=_PROBE_HEADERS)
                     resp = conn.getresponse()
                     status_code = resp.status
@@ -201,6 +216,7 @@ class _UpstreamTarget:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self._close_conn()
 
 
@@ -307,18 +323,20 @@ def check_all_services(
 class _CoalescedHealthCache:
     """Lock-free read / single-flight refresh cache serving pre-encoded HTTP wire frames."""
 
-    __slots__ = ("_targets", "_ttl", "_lock", "_snapshot")
+    __slots__ = ("_targets", "_ttl", "_lock", "_snapshot", "_closed")
 
     _targets: tuple[_UpstreamTarget, ...]
     _ttl: float
     _lock: threading.Lock
     _snapshot: _CachedSnapshot | None
+    _closed: bool
 
     def __init__(self, targets: tuple[_UpstreamTarget, ...], ttl_seconds: float = 2.0) -> None:
         self._targets = targets
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._snapshot = None
+        self._closed = False
 
     def get_snapshot(self) -> _CachedSnapshot:
         # Lock-free fast path: reading a reference is atomic in CPython
@@ -331,14 +349,28 @@ class _CoalescedHealthCache:
             snap = self._snapshot
             if snap is not None and time.monotonic() < snap.expires_at:
                 return snap
+            if self._closed:
+                if snap is not None:
+                    return snap
+                return _CachedSnapshot(
+                    503,
+                    {
+                        "status": "degraded",
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "services": [],
+                    },
+                    0.0,
+                )
             status, payload = _probe_targets(self._targets)
             fresh = _CachedSnapshot(status, payload, time.monotonic() + self._ttl)
             self._snapshot = fresh
             return fresh
 
     def close(self) -> None:
-        for t in self._targets:
-            t.close()
+        with self._lock:
+            self._closed = True
+            for t in self._targets:
+                t.close()
 
 
 class _HealthHandlerBase(BaseHTTPRequestHandler):

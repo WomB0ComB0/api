@@ -154,6 +154,67 @@ class HealthAggregatorTests(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_close_prevents_post_shutdown_socket_leaks_and_connect_error_closes(self) -> None:
+        from unittest import mock
+        from main import _CoalescedHealthCache, _UpstreamTarget
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = b'{"status":"healthy"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        upstream = HTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        up_port = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        try:
+            target = _UpstreamTarget("svc", f"http://127.0.0.1:{up_port}/ok")
+            cache = _CoalescedHealthCache((target,), ttl_seconds=0.0)
+
+            # Warm keep-alive connection and verify reused socket updates timeout
+            res1 = target.probe(timeout=2.5)
+            self.assertEqual(res1["status"], "healthy")
+            self.assertIsNotNone(target._conn)
+            res2 = target.probe(timeout=1.25)
+            self.assertEqual(res2["status"], "healthy")
+            assert target._conn is not None and target._conn.sock is not None
+            self.assertAlmostEqual(target._conn.sock.gettimeout(), 1.25)
+
+            # Close cache -> must close target and refuse opening any new socket afterward
+            cache.close()
+            self.assertIsNone(target._conn)
+
+            after_close = target.probe(timeout=1.0)
+            self.assertEqual(after_close["status"], "unhealthy")
+            self.assertEqual(after_close.get("error"), "shutting down")
+            self.assertIsNone(target._conn)
+
+            snap = cache.get_snapshot()
+            self.assertEqual(snap.status, 503)
+            self.assertIsNone(target._conn)
+
+            # If setsockopt fails inside _connect(), the newly opened HTTPConnection must be closed
+            t_err = _UpstreamTarget("err", f"http://127.0.0.1:{up_port}/ok")
+            fake_sock = mock.MagicMock()
+            fake_sock.setsockopt.side_effect = OSError("setsockopt failed")
+            fake_conn = mock.MagicMock()
+            fake_conn.sock = fake_sock
+            with mock.patch("main.http.client.HTTPConnection", return_value=fake_conn):
+                with self.assertRaises(OSError):
+                    t_err._connect(1.0)
+            fake_conn.close.assert_called_once()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

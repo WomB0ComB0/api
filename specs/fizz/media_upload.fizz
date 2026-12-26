@@ -1,0 +1,64 @@
+# FizzBee formal model of Go `services/media/internal/application/media/upload.go`
+# (`UploadUseCase.Execute`, post-fix: DB-claim-first via UNIQUE(r2_key)).
+#
+# Models 2 concurrent direct uploads (`u1`, `u2`) of identical content by the same user
+# across multiple replicas, including DB transient errors and R2 PutObject failures.
+#
+# Safety invariants:
+#   1. NoCommittedAssetMissingFromR2: Once all uploads finish (settled), whenever a committed
+#      metadata row exists in Postgres (`db_has_row`), the object MUST exist in R2 (`r2_has_obj`).
+#   2. AtMostOneOwner: At most one upload can claim the DB row and write to R2.
+
+UPLOADS = ["u1", "u2"]
+
+always assertion NoCommittedAssetMissingFromR2:
+    settled = (phase["u1"] in ["done", "failed"]) and (phase["u2"] in ["done", "failed"])
+    if settled:
+        return (not db_has_row) or r2_has_obj
+    return True
+
+always assertion AtMostOneSucceeded:
+    return succeeded_count <= 1
+
+action Init:
+    r2_has_obj = False
+    db_has_row = False
+    db_owner = "none"
+    succeeded_count = 0
+    phase = {"u1": "idle", "u2": "idle"}
+
+# Step 1: Atomically claim UNIQUE(r2_key) in Postgres BEFORE touching R2
+atomic action ClaimDBSuccess:
+    oneof u in UPLOADS:
+        if phase[u] == "idle" and not db_has_row:
+            db_has_row = True
+            db_owner = u
+            phase[u] = "claimed"
+
+atomic action ClaimDBConflict:
+    oneof u in UPLOADS:
+        if phase[u] == "idle" and db_has_row:
+            # Returns 409 Conflict immediately without touching R2
+            phase[u] = "failed"
+
+atomic action ClaimDBTransientError:
+    oneof u in UPLOADS:
+        if phase[u] == "idle":
+            # Returns 500 immediately without touching R2
+            phase[u] = "failed"
+
+# Step 2: Only the sole DB claim owner writes to R2
+atomic action PutObjectSuccess:
+    oneof u in UPLOADS:
+        if phase[u] == "claimed" and db_owner == u:
+            r2_has_obj = True
+            succeeded_count = succeeded_count + 1
+            phase[u] = "done"
+
+atomic action PutObjectFailureAndRollbackDB:
+    oneof u in UPLOADS:
+        if phase[u] == "claimed" and db_owner == u:
+            # Roll back only our own claimed DB row
+            db_has_row = False
+            db_owner = "none"
+            phase[u] = "failed"

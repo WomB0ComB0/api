@@ -1,0 +1,91 @@
+# FizzBee formal model of Go `services/media/internal/api/http/middleware/ratelimit.go`
+# (`SlidingWindowLimiter.Allow`, post-fix).
+#
+# Post-fix captures `l.now()` inside `l.mu.Lock()` and clamps backward wall-clock steps
+# (NTP rollback) so `b.windowStart` is monotonically non-decreasing and Window-1 limits
+# can never be wiped.
+
+WORKERS = ["g1", "g2"]
+LIMIT = 2
+
+always assertion BucketWindowNeverRegresses:
+    return bucket_window >= max_bucket_window
+
+always assertion WindowOneNeverExceedsLimit:
+    return allowed_in_w1 <= LIMIT
+
+action Init:
+    clock_window = 0
+    bucket_window = -1
+    max_bucket_window = -1
+    prev_count = 0
+    curr_count = 0
+    allowed_in_w1 = 0
+    phase = {"g1": "idle", "g2": "idle"}
+    w1_reqs = 0
+    ntp_rolled_back = False
+
+atomic action TickWindow:
+    if clock_window < 1:
+        clock_window = clock_window + 1
+
+# Even model an NTP wall-clock rollback from window 1 back to window 0
+atomic action NtpClockRollback:
+    if clock_window == 1 and not ntp_rolled_back:
+        clock_window = 0
+        ntp_rolled_back = True
+
+atomic action EnterAllow:
+    oneof g in WORKERS:
+        if phase[g] == "idle":
+            phase[g] = "waiting_lock"
+
+# Post-fix: reads `l.now()` INSIDE `l.mu.Lock()` and enforces monotonic window transitions
+atomic action AcquireLockAndConsume:
+    oneof g in WORKERS:
+        if phase[g] == "waiting_lock":
+            ws = clock_window
+            if bucket_window == -1:
+                bucket_window = ws
+                prev_count = 0
+                curr_count = 0
+            elif ws > bucket_window:
+                if bucket_window == ws - 1:
+                    prev_count = curr_count
+                else:
+                    prev_count = 0
+                bucket_window = ws
+                curr_count = 0
+            elif ws < bucket_window:
+                # Clamp to active bucket_window on NTP rollback
+                ws = bucket_window
+            if bucket_window > max_bucket_window:
+                max_bucket_window = bucket_window
+            if curr_count + 1 <= LIMIT:
+                curr_count = curr_count + 1
+                if ws == 1:
+                    allowed_in_w1 = allowed_in_w1 + 1
+            phase[g] = "done"
+
+atomic action FastWindowOneRequest:
+    if clock_window == 1 and w1_reqs < 3:
+        w1_reqs = w1_reqs + 1
+        ws = 1
+        if bucket_window == -1:
+            bucket_window = ws
+            prev_count = 0
+            curr_count = 0
+        elif ws > bucket_window:
+            if bucket_window == ws - 1:
+                prev_count = curr_count
+            else:
+                prev_count = 0
+            bucket_window = ws
+            curr_count = 0
+        elif ws < bucket_window:
+            ws = bucket_window
+        if bucket_window > max_bucket_window:
+            max_bucket_window = bucket_window
+        if curr_count + 1 <= LIMIT:
+            curr_count = curr_count + 1
+            allowed_in_w1 = allowed_in_w1 + 1

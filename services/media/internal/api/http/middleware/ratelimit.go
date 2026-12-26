@@ -48,7 +48,6 @@ func NewSlidingWindowLimiter(maxBuckets int) *SlidingWindowLimiter {
 
 // Allow evaluates and consumes 1 token for key under policy.
 func (l *SlidingWindowLimiter) Allow(key string, policy RateLimitPolicy) (allowed bool, remaining int, resetDeltaSec int) {
-	nowMs := l.now().UnixMilli()
 	windowMs := policy.Window.Milliseconds()
 	if windowMs <= 0 {
 		windowMs = int64(time.Minute / time.Millisecond)
@@ -58,15 +57,11 @@ func (l *SlidingWindowLimiter) Allow(key string, policy RateLimitPolicy) (allowe
 		limit = 1
 	}
 
-	windowStart := (nowMs / windowMs) * windowMs
-	resetAtMs := windowStart + windowMs
-	deltaSec := int(math.Ceil(float64(resetAtMs-nowMs) / 1000.0))
-	if deltaSec < 1 {
-		deltaSec = 1
-	}
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	nowMs := l.now().UnixMilli()
+	windowStart := (nowMs / windowMs) * windowMs
 
 	b, exists := l.buckets[key]
 	if !exists {
@@ -75,16 +70,29 @@ func (l *SlidingWindowLimiter) Allow(key string, policy RateLimitPolicy) (allowe
 		}
 		b = &slidingBucket{windowStart: windowStart}
 		l.buckets[key] = b
-	} else if b.windowStart == windowStart-windowMs {
+	} else if windowStart > b.windowStart {
+		if b.windowStart == windowStart-windowMs {
+			b.prevCount = b.currCount
+		} else {
+			b.prevCount = 0
+		}
 		b.windowStart = windowStart
-		b.prevCount = b.currCount
 		b.currCount = 0
-	} else if b.windowStart != windowStart {
-		b.windowStart = windowStart
-		b.prevCount = 0
-		b.currCount = 0
+	} else if windowStart < b.windowStart {
+		// Wall clock stepped backwards (e.g. NTP rollback): never regress the active
+		// window or wipe its counter.
+		windowStart = b.windowStart
+		nowMs = b.windowStart
 	}
-	b.lastSeen = nowMs
+	if nowMs > b.lastSeen {
+		b.lastSeen = nowMs
+	}
+
+	resetAtMs := windowStart + windowMs
+	deltaSec := int(math.Ceil(float64(resetAtMs-nowMs) / 1000.0))
+	if deltaSec < 1 {
+		deltaSec = 1
+	}
 
 	elapsed := float64(nowMs - windowStart)
 	weight := math.Max(0, 1.0-(elapsed/float64(windowMs)))

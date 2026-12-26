@@ -171,17 +171,6 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 
 	hashHex := hex.EncodeToString(hash.Sum(nil))
 	r2Key := model.BuildObjectKey(visibility, in.Actor.UserID, hashHex[:32]+filename.Ext)
-
-	// Record whether this content-addressed key already existed so a transient DB Save
-	// failure on a duplicate re-upload never destroys a live, previously confirmed object.
-	_, headErr := uc.store.HeadObject(ctx, r2Key)
-	existedBefore := headErr == nil
-
-	etag, err := uc.store.PutObject(ctx, r2Key, in.File, mimeType)
-	if err != nil {
-		return nil, apperr.External("failed to upload object to storage", err)
-	}
-
 	publicURL := fmt.Sprintf("%s/%s", uc.cdnBaseURL, r2Key)
 	asset, err := model.NewAsset(
 		in.Actor.UserID,
@@ -191,22 +180,22 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		r2Key,
 		publicURL,
 		visibility,
-		etag,
+		"",
 		hashHex,
 		map[string]any{},
 	)
 	if err != nil {
-		if !existedBefore {
-			_ = uc.store.DeleteObject(ctx, r2Key)
-		}
 		return nil, err
 	}
 
+	// Atomically claim the content-addressed r2Key in Postgres (UNIQUE(r2_key)) BEFORE
+	// writing to R2 so concurrent uploads across replicas can never race on PutObject/DeleteObject
+	// and destroy a committed asset's backing object.
 	if uc.repo != nil {
 		saved, err := uc.repo.Save(ctx, asset)
 		if err != nil {
-			if !existedBefore {
-				_ = uc.store.DeleteObject(ctx, r2Key)
+			if apperr.IsType(err, apperr.TypeConflict) {
+				return nil, apperr.Conflict("asset already exists")
 			}
 			return nil, apperr.System("failed to persist asset metadata", err)
 		}
@@ -214,6 +203,15 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 	} else {
 		asset.ID = hashHex[:32]
 	}
+
+	etag, err := uc.store.PutObject(ctx, r2Key, in.File, mimeType)
+	if err != nil {
+		if uc.repo != nil {
+			_ = uc.repo.Delete(ctx, asset.ID)
+		}
+		return nil, apperr.External("failed to upload object to storage", err)
+	}
+	asset.ETag = etag
 
 	asset.MarkUploaded()
 	_ = uc.bus.Publish(ctx, asset.PullEvents()...)
