@@ -1,0 +1,41 @@
+# FizzBee formal model of Go `services/media/internal/application/factory.go` + `policy.go`
+# + `upload.go` + `presign.go` (post-fix: shared per-user QuotaLocker on Factory).
+#
+# Models an untrusted user with quota `MAX_OBJECTS = 2` (starting at 1 object) firing
+# 2 concurrent uploads (`u1`, `u2`) through `Factory.Upload()`.
+#
+# Post-fix:
+#   - `Factory` shares a ref-counted per-user `QuotaLocker` across `Upload()` and `ConfirmUpload()`.
+#   - `[checkQuota -> repo.Save]` executes under the per-user mutex (released before R2 I/O).
+#
+# Safety invariant:
+#   UntrustedQuotaNeverExceeded: `db_objects` never exceeds `MAX_OBJECTS`.
+
+UPLOADS = ["u1", "u2"]
+MAX_OBJECTS = 2
+
+always assertion UntrustedQuotaNeverExceeded:
+    return db_objects <= MAX_OBJECTS
+
+action Init:
+    db_objects = 1
+    quota_lock_owner = "none"
+    phase = {"u1": "idle", "u2": "idle"}
+
+atomic action AcquireQuotaLockAndCheck:
+    oneof u in UPLOADS:
+        if phase[u] == "idle" and quota_lock_owner == "none":
+            quota_lock_owner = u
+            if db_objects < MAX_OBJECTS:
+                phase[u] = "quota_ok"
+            else:
+                # Immediately release lock on denial
+                quota_lock_owner = "none"
+                phase[u] = "denied"
+
+atomic action SaveDBAndReleaseLock:
+    oneof u in UPLOADS:
+        if phase[u] == "quota_ok" and quota_lock_owner == u:
+            db_objects = db_objects + 1
+            quota_lock_owner = "none"
+            phase[u] = "done"

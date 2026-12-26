@@ -25,6 +25,7 @@ type UploadUseCase struct {
 	cdnBaseURL     string
 	maxUploadBytes int64
 	policy         UploadPolicy
+	quotaLocks     *QuotaLocker
 }
 
 func NewUploadUseCase(
@@ -50,7 +51,16 @@ func NewUploadUseCase(
 		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
 		maxUploadBytes: maxUploadBytes,
 		policy:         policy.Normalized(),
+		quotaLocks:     NewQuotaLocker(),
 	}
+}
+
+// WithQuotaLocker binds a shared per-user QuotaLocker (used by Factory across HTTP requests).
+func (uc *UploadUseCase) WithQuotaLocker(locker *QuotaLocker) *UploadUseCase {
+	if locker != nil {
+		uc.quotaLocks = locker
+	}
+	return uc
 }
 
 func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO, error) {
@@ -167,10 +177,6 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		}
 	}
 
-	if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, totalSize); err != nil {
-		return nil, err
-	}
-
 	hashHex := hex.EncodeToString(hash.Sum(nil))
 	// Use a globally unique UUID key per upload (matching PresignUploadUseCase) so an asset's R2
 	// object key is never reused after deletion, closing cross-replica delete/re-upload ABA races
@@ -194,10 +200,22 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		return nil, err
 	}
 
+	// For untrusted accounts, hold the per-user quota lock across [checkQuota -> repo.Save]
+	// (and release before R2 PutObject) so concurrent uploads cannot bypass object/byte quotas.
+	unlockQuota := func() {}
+	if !uc.policy.IsTrusted(in.Actor.Role) {
+		unlockQuota = uc.quotaLocks.Lock(in.Actor.UserID)
+	}
+	if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, totalSize); err != nil {
+		unlockQuota()
+		return nil, err
+	}
+
 	// Atomically claim the r2Key in Postgres (UNIQUE(r2_key)) BEFORE writing to R2 so failed
 	// uploads roll back cleanly without ever leaving dangling committed DB rows.
 	if uc.repo != nil {
 		saved, err := uc.repo.Save(ctx, asset)
+		unlockQuota()
 		if err != nil {
 			if apperr.IsType(err, apperr.TypeConflict) {
 				return nil, apperr.Conflict("asset already exists")
@@ -206,6 +224,7 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		}
 		asset = saved
 	} else {
+		unlockQuota()
 		asset.ID = objectID
 	}
 

@@ -3,6 +3,7 @@ package media_test
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 
 	"api/media/internal/application"
@@ -180,5 +181,51 @@ func TestUntrustedUploadsFailClosedWithoutRepository(t *testing.T) {
 	admin := media.Actor{UserID: uuid.NewString(), Role: "admin"}
 	if _, err := uploadPNG(factory, admin, "public", testPNG); err != nil {
 		t.Fatalf("admin upload without repository should still work, got %v", err)
+	}
+}
+
+func TestConcurrentUntrustedUploadsRespectQuotaAcrossFactoryCalls(t *testing.T) {
+	var mu sync.Mutex
+	baseStore := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+	store := &failingPutStore{memStore: baseStore, mu: &mu}
+	baseRepo := &memRepo{assets: map[string]*model.Asset{}}
+	repo := &lockedRepo{mu: &mu, inner: baseRepo}
+
+	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20).
+		WithUploadPolicy(media.UploadPolicy{
+			AllowUntrustedPrivate: true,
+			UntrustedMaxObjects:   2,
+			UntrustedMaxBytes:     1024,
+		})
+	user := media.Actor{UserID: uuid.NewString(), Role: "user"}
+
+	// Fire 6 concurrent uploads through separate factory.Upload() calls (matching MediaHandler).
+	const attempts = 6
+	var wg sync.WaitGroup
+	errs := make([]error, attempts)
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = uploadPNG(factory, user, "private", pngWithSuffix(uuid.NewString()))
+		}(i)
+	}
+	wg.Wait()
+
+	var okCount, forbiddenCount int
+	for _, err := range errs {
+		if err == nil {
+			okCount++
+		} else if apperr.IsType(err, apperr.TypeForbidden) {
+			forbiddenCount++
+		} else {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if okCount != 2 || forbiddenCount != attempts-2 {
+		t.Fatalf("expected exactly 2 allowed and %d forbidden, got %d allowed and %d forbidden", attempts-2, okCount, forbiddenCount)
+	}
+	if len(baseRepo.assets) != 2 {
+		t.Fatalf("expected exactly 2 stored objects under quota, got %d", len(baseRepo.assets))
 	}
 }

@@ -1,6 +1,8 @@
 package application
 
 import (
+	"sync"
+
 	"api/media/internal/application/media"
 	"api/media/internal/domain/event"
 	"api/media/internal/domain/port"
@@ -16,6 +18,9 @@ type Factory struct {
 	cdnBaseURL     string
 	maxUploadBytes int64
 	uploadPolicy   media.UploadPolicy
+	confirming     *sync.Map
+	deleting       *sync.Map
+	quotaLocks     *media.QuotaLocker
 }
 
 func NewFactory(
@@ -39,6 +44,9 @@ func NewFactory(
 		cdnBaseURL:     cdnBaseURL,
 		maxUploadBytes: maxUploadBytes,
 		uploadPolicy:   media.DefaultUploadPolicy(),
+		confirming:     &sync.Map{},
+		deleting:       &sync.Map{},
+		quotaLocks:     media.NewQuotaLocker(),
 	}
 }
 
@@ -54,7 +62,8 @@ func (f *Factory) WithUploadPolicy(policy media.UploadPolicy) *Factory {
 func (f *Factory) UploadPolicy() media.UploadPolicy { return f.uploadPolicy }
 
 func (f *Factory) Upload() *media.UploadUseCase {
-	return media.NewUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy)
+	return media.NewUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy).
+		WithQuotaLocker(f.quotaLocks)
 }
 
 func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
@@ -62,7 +71,8 @@ func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
 }
 
 func (f *Factory) ConfirmUpload() *media.ConfirmUploadUseCase {
-	return media.NewConfirmUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy)
+	return media.NewConfirmUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy).
+		WithSharedLocks(f.confirming, f.quotaLocks)
 }
 
 func (f *Factory) GetAsset() *media.GetAssetUseCase {
@@ -74,7 +84,8 @@ func (f *Factory) ListAssets() *media.ListAssetsUseCase {
 }
 
 func (f *Factory) DeleteAsset() *media.DeleteAssetUseCase {
-	return media.NewDeleteAssetUseCase(f.store, f.repo, f.bus)
+	return media.NewDeleteAssetUseCase(f.store, f.repo, f.bus).
+		WithDeletingMap(f.deleting)
 }
 
 func (f *Factory) SignURL() *media.SignURLUseCase {

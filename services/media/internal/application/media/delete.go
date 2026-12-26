@@ -16,7 +16,7 @@ type DeleteAssetUseCase struct {
 	store    port.ObjectStore
 	repo     port.AssetRepository
 	bus      event.EventBus
-	deleting sync.Map
+	deleting *sync.Map
 }
 
 func NewDeleteAssetUseCase(store port.ObjectStore, repo port.AssetRepository, bus event.EventBus) *DeleteAssetUseCase {
@@ -24,10 +24,19 @@ func NewDeleteAssetUseCase(store port.ObjectStore, repo port.AssetRepository, bu
 		bus = event.NoopEventBus{}
 	}
 	return &DeleteAssetUseCase{
-		store: store,
-		repo:  repo,
-		bus:   bus,
+		store:    store,
+		repo:     repo,
+		bus:      bus,
+		deleting: &sync.Map{},
 	}
+}
+
+// WithDeletingMap binds a shared in-flight delete map (used by Factory across HTTP requests).
+func (uc *DeleteAssetUseCase) WithDeletingMap(deleting *sync.Map) *DeleteAssetUseCase {
+	if deleting != nil {
+		uc.deleting = deleting
+	}
+	return uc
 }
 
 func (uc *DeleteAssetUseCase) Execute(ctx context.Context, in DeleteAssetInput) error {

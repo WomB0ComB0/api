@@ -4,11 +4,61 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"api/media/internal/domain/model"
 	"api/media/internal/domain/port"
 	"api/media/internal/pkg/apperr"
 )
+
+// QuotaLocker provides ref-counted per-user mutual exclusion around untrusted
+// quota check + DB claim critical sections without leaking idle map entries.
+type QuotaLocker struct {
+	mu    sync.Mutex
+	locks map[string]*quotaLockEntry
+}
+
+type quotaLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// NewQuotaLocker creates a bounded, self-cleaning per-user quota locker.
+func NewQuotaLocker() *QuotaLocker {
+	return &QuotaLocker{locks: make(map[string]*quotaLockEntry)}
+}
+
+// Lock acquires the per-user mutex for userID and returns an unlock function.
+func (q *QuotaLocker) Lock(userID string) func() {
+	if q == nil {
+		return func() {}
+	}
+	q.mu.Lock()
+	if q.locks == nil {
+		q.locks = make(map[string]*quotaLockEntry)
+	}
+	entry, ok := q.locks[userID]
+	if !ok {
+		entry = &quotaLockEntry{}
+		q.locks[userID] = entry
+	}
+	entry.refs++
+	q.mu.Unlock()
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			q.mu.Lock()
+			entry.refs--
+			if entry.refs == 0 {
+				delete(q.locks, userID)
+			}
+			q.mu.Unlock()
+		})
+	}
+}
 
 const (
 	DefaultTrustedUploadRole     = "admin"

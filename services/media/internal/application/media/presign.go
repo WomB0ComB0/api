@@ -116,7 +116,8 @@ type ConfirmUploadUseCase struct {
 	cdnBaseURL     string
 	maxUploadBytes int64
 	policy         UploadPolicy
-	confirming     sync.Map
+	confirming     *sync.Map
+	quotaLocks     *QuotaLocker
 }
 
 func NewConfirmUploadUseCase(
@@ -142,7 +143,20 @@ func NewConfirmUploadUseCase(
 		cdnBaseURL:     strings.TrimRight(cdnBaseURL, "/"),
 		maxUploadBytes: maxUploadBytes,
 		policy:         policy.Normalized(),
+		confirming:     &sync.Map{},
+		quotaLocks:     NewQuotaLocker(),
 	}
+}
+
+// WithSharedLocks binds shared confirming and quota coordination locks across HTTP requests.
+func (uc *ConfirmUploadUseCase) WithSharedLocks(confirming *sync.Map, quotaLocks *QuotaLocker) *ConfirmUploadUseCase {
+	if confirming != nil {
+		uc.confirming = confirming
+	}
+	if quotaLocks != nil {
+		uc.quotaLocks = quotaLocks
+	}
+	return uc
 }
 
 func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInput) (*AssetDTO, error) {
@@ -271,10 +285,20 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 	}
 
 	// Atomically claim finalKey in Postgres BEFORE promoting the staging object into live storage.
-	// Across multiple replicas, the UNIQUE(r2_key) constraint guarantees at most one confirm wins
-	// so a concurrent/reused presigned URL can never overwrite or roll back a committed CDN asset.
+	// For untrusted accounts, hold the per-user quota lock across the final quota re-check + Save
+	// so concurrent confirms/uploads cannot bypass object or byte quotas.
+	unlockQuota := func() {}
+	if !uc.policy.IsTrusted(in.Actor.Role) {
+		unlockQuota = uc.quotaLocks.Lock(in.Actor.UserID)
+		if err := uc.policy.checkQuota(ctx, uc.repo, in.Actor, meta.Size); err != nil {
+			unlockQuota()
+			_ = uc.store.DeleteObject(ctx, cleanKey)
+			return nil, err
+		}
+	}
 	if uc.repo != nil {
 		saved, err := uc.repo.Save(ctx, asset)
+		unlockQuota()
 		if err != nil {
 			if apperr.IsType(err, apperr.TypeConflict) {
 				// Do not delete cleanKey here: the winning confirm may still be promoting it.
@@ -284,6 +308,7 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 		}
 		asset = saved
 	} else {
+		unlockQuota()
 		asset.ID = uuid.NewString()
 	}
 
