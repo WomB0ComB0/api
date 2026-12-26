@@ -114,8 +114,9 @@ func (m *memStore) PresignPutObject(_ context.Context, key, _ string, contentLen
 func (m *memStore) HealthCheck(context.Context) error { return nil }
 
 type memRepo struct {
-	assets  map[string]*model.Asset
-	queries int
+	assets       map[string]*model.Asset
+	queries      int
+	usageQueries int
 }
 
 func (m *memRepo) Save(_ context.Context, a *model.Asset) (*model.Asset, error) {
@@ -186,6 +187,7 @@ func (m *memRepo) ListByUser(_ context.Context, userID string, limit, offset int
 
 func (m *memRepo) UsageByUser(_ context.Context, userID string) (int, int64, error) {
 	m.queries++
+	m.usageQueries++
 	objects, used := 0, int64(0)
 	for _, a := range m.assets {
 		if a.UserID == userID {
@@ -889,4 +891,238 @@ func TestConcurrentIdenticalUploadNeverDeletesCommittedR2Object(t *testing.T) {
 	if len(baseRepo.assets) != beforeRows {
 		t.Fatalf("expected DB row rollback on PutObject failure, got %d rows (want %d)", len(baseRepo.assets), beforeRows)
 	}
+}
+
+type blockingPutStore struct {
+	*memStore
+	mu          sync.Mutex
+	putEntered  chan string
+	putRelease  chan struct{}
+	blockOnce   bool
+}
+
+func (b *blockingPutStore) PutObject(ctx context.Context, key string, body io.Reader, contentType string) (string, error) {
+	b.mu.Lock()
+	shouldBlock := b.blockOnce
+	b.blockOnce = false
+	b.mu.Unlock()
+	if shouldBlock {
+		b.putEntered <- key
+		<-b.putRelease
+	}
+	return b.memStore.PutObject(ctx, key, body, contentType)
+}
+
+func (b *blockingPutStore) DeleteObject(ctx context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.memStore.DeleteObject(ctx, key)
+}
+
+type blockingDeleteRepo struct {
+	*memRepo
+	mu            sync.Mutex
+	deleteEntered chan string
+	deleteRelease chan struct{}
+	blockDelete   bool
+}
+
+func (r *blockingDeleteRepo) Save(ctx context.Context, asset *model.Asset) (*model.Asset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memRepo.Save(ctx, asset)
+}
+
+func (r *blockingDeleteRepo) FindByID(ctx context.Context, id string) (*model.Asset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memRepo.FindByID(ctx, id)
+}
+
+func (r *blockingDeleteRepo) ListByUser(ctx context.Context, userID string, limit, offset int) ([]model.Asset, int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memRepo.ListByUser(ctx, userID, limit, offset)
+}
+
+func (r *blockingDeleteRepo) Delete(ctx context.Context, id string) error {
+	r.mu.Lock()
+	shouldBlock := r.blockDelete
+	r.blockDelete = false
+	r.mu.Unlock()
+	if shouldBlock {
+		r.deleteEntered <- id
+		<-r.deleteRelease
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.memRepo.Delete(ctx, id)
+}
+
+func TestDeleteDuringInFlightUploadBlockedOnSameReplica(t *testing.T) {
+	baseStore := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+	store := &blockingPutStore{
+		memStore:   baseStore,
+		putEntered: make(chan string, 1),
+		putRelease: make(chan struct{}),
+		blockOnce:  true,
+	}
+	repo := &blockingDeleteRepo{memRepo: &memRepo{assets: map[string]*model.Asset{}}}
+	factory := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+	actor := media.Actor{UserID: uuid.NewString(), Role: "admin"}
+	png := []byte("\x89PNG\r\n\x1a\nsame-replica-guard")
+
+	type uploadRes struct {
+		dto *media.AssetDTO
+		err error
+	}
+	done := make(chan uploadRes, 1)
+	go func() {
+		dto, err := factory.Upload().Execute(context.Background(), media.UploadInput{
+			Actor:    actor,
+			Filename: "photo.png",
+			File:     bytes.NewReader(png),
+		})
+		done <- uploadRes{dto: dto, err: err}
+	}()
+
+	key := <-store.putEntered
+	// Look up the committed DB row while PutObject is still blocked.
+	assets, _, err := repo.ListByUser(context.Background(), actor.UserID, 10, 0)
+	if err != nil || len(assets) != 1 {
+		close(store.putRelease)
+		t.Fatalf("expected 1 committed DB row during PutObject, got %d (err=%v)", len(assets), err)
+	}
+
+	delErr := factory.DeleteAsset().Execute(context.Background(), media.DeleteAssetInput{
+		Actor:   actor,
+		AssetID: assets[0].ID,
+	})
+	if !apperr.IsType(delErr, apperr.TypeConflict) {
+		close(store.putRelease)
+		t.Fatalf("expected 409 Conflict when deleting in-flight upload on same replica, got %v", delErr)
+	}
+
+	close(store.putRelease)
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("expected upload to complete cleanly, got %v", res.err)
+	}
+	if _, ok := baseStore.objects[key]; !ok {
+		t.Fatalf("expected live R2 object %s to exist after blocked delete", key)
+	}
+	if len(repo.assets) != 1 {
+		t.Fatalf("expected DB row to remain intact, got %d", len(repo.assets))
+	}
+}
+
+func TestCrossReplicaDeleteDuringUploadLeavesNoOrphanR2Object(t *testing.T) {
+	t.Run("case1_delete_completes_before_upload_recheck", func(t *testing.T) {
+		baseStore := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+		store := &blockingPutStore{
+			memStore:   baseStore,
+			putEntered: make(chan string, 1),
+			putRelease: make(chan struct{}),
+			blockOnce:  true,
+		}
+		repo := &blockingDeleteRepo{memRepo: &memRepo{assets: map[string]*model.Asset{}}}
+		// Two independent factories simulate two distinct replicas with no shared in-memory maps.
+		replica1 := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+		replica2 := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+		actor := media.Actor{UserID: uuid.NewString(), Role: "admin"}
+
+		uploadErr := make(chan error, 1)
+		go func() {
+			_, err := replica1.Upload().Execute(context.Background(), media.UploadInput{
+				Actor:    actor,
+				Filename: "cross1.png",
+				File:     bytes.NewReader([]byte("\x89PNG\r\n\x1a\ncross-replica-1")),
+			})
+			uploadErr <- err
+		}()
+
+		<-store.putEntered
+		assets, _, _ := repo.ListByUser(context.Background(), actor.UserID, 10, 0)
+		if len(assets) != 1 {
+			close(store.putRelease)
+			t.Fatalf("expected 1 DB row before cross-replica delete, got %d", len(assets))
+		}
+		if err := replica2.DeleteAsset().Execute(context.Background(), media.DeleteAssetInput{
+			Actor:   actor,
+			AssetID: assets[0].ID,
+		}); err != nil {
+			close(store.putRelease)
+			t.Fatalf("cross-replica delete failed: %v", err)
+		}
+
+		close(store.putRelease)
+		if err := <-uploadErr; !apperr.IsType(err, apperr.TypeConflict) {
+			t.Fatalf("expected upload to detect concurrent deletion and return Conflict, got %v", err)
+		}
+		if len(baseStore.objects) != 0 || len(repo.assets) != 0 {
+			t.Fatalf("expected 0 R2 objects and 0 DB rows, got r2=%d db=%d", len(baseStore.objects), len(repo.assets))
+		}
+	})
+
+	t.Run("case2_delete_db_commits_after_upload_recheck", func(t *testing.T) {
+		baseStore := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+		store := &blockingPutStore{
+			memStore:   baseStore,
+			putEntered: make(chan string, 1),
+			putRelease: make(chan struct{}),
+			blockOnce:  true,
+		}
+		repo := &blockingDeleteRepo{
+			memRepo:       &memRepo{assets: map[string]*model.Asset{}},
+			deleteEntered: make(chan string, 1),
+			deleteRelease: make(chan struct{}),
+			blockDelete:   true,
+		}
+		replica1 := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+		replica2 := application.NewFactory(store, repo, nil, nil, nil, "https://cdn.mikeodnis.dev", 10<<20)
+		actor := media.Actor{UserID: uuid.NewString(), Role: "admin"}
+
+		uploadDone := make(chan error, 1)
+		go func() {
+			_, err := replica1.Upload().Execute(context.Background(), media.UploadInput{
+				Actor:    actor,
+				Filename: "cross2.png",
+				File:     bytes.NewReader([]byte("\x89PNG\r\n\x1a\ncross-replica-2")),
+			})
+			uploadDone <- err
+		}()
+
+		<-store.putEntered
+		assets, _, _ := repo.ListByUser(context.Background(), actor.UserID, 10, 0)
+		if len(assets) != 1 {
+			close(store.putRelease)
+			close(repo.deleteRelease)
+			t.Fatalf("expected 1 DB row, got %d", len(assets))
+		}
+
+		delDone := make(chan error, 1)
+		go func() {
+			delDone <- replica2.DeleteAsset().Execute(context.Background(), media.DeleteAssetInput{
+				Actor:   actor,
+				AssetID: assets[0].ID,
+			})
+		}()
+
+		// Wait until Delete has already run its pre-DB DeleteObject(K) and paused right before repo.Delete(id).
+		<-repo.deleteEntered
+		// Now let Upload finish PutObject(K) and FindByID(id) (which still sees the DB row!).
+		close(store.putRelease)
+		if err := <-uploadDone; err != nil {
+			close(repo.deleteRelease)
+			t.Fatalf("expected upload to succeed before DB delete, got %v", err)
+		}
+		// Now let Delete commit repo.Delete(id) + post-DB cleanup DeleteObject(K).
+		close(repo.deleteRelease)
+		if err := <-delDone; err != nil {
+			t.Fatalf("expected cross-replica delete to succeed, got %v", err)
+		}
+		if len(baseStore.objects) != 0 || len(repo.assets) != 0 {
+			t.Fatalf("expected Dekker post-DB cleanup to leave 0 R2 objects and 0 DB rows, got r2=%d db=%d", len(baseStore.objects), len(repo.assets))
+		}
+	})
 }

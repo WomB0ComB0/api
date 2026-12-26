@@ -13,10 +13,11 @@ import (
 )
 
 type DeleteAssetUseCase struct {
-	store    port.ObjectStore
-	repo     port.AssetRepository
-	bus      event.EventBus
-	deleting *sync.Map
+	store     port.ObjectStore
+	repo      port.AssetRepository
+	bus       event.EventBus
+	deleting  *sync.Map
+	uploading *sync.Map
 }
 
 func NewDeleteAssetUseCase(store port.ObjectStore, repo port.AssetRepository, bus event.EventBus) *DeleteAssetUseCase {
@@ -24,10 +25,11 @@ func NewDeleteAssetUseCase(store port.ObjectStore, repo port.AssetRepository, bu
 		bus = event.NoopEventBus{}
 	}
 	return &DeleteAssetUseCase{
-		store:    store,
-		repo:     repo,
-		bus:      bus,
-		deleting: &sync.Map{},
+		store:     store,
+		repo:      repo,
+		bus:       bus,
+		deleting:  &sync.Map{},
+		uploading: &sync.Map{},
 	}
 }
 
@@ -35,6 +37,15 @@ func NewDeleteAssetUseCase(store port.ObjectStore, repo port.AssetRepository, bu
 func (uc *DeleteAssetUseCase) WithDeletingMap(deleting *sync.Map) *DeleteAssetUseCase {
 	if deleting != nil {
 		uc.deleting = deleting
+	}
+	return uc
+}
+
+// WithUploadingMap binds a shared map of in-flight live R2 keys (used by Factory to refuse
+// deleting an asset whose R2 write is still in progress on this replica).
+func (uc *DeleteAssetUseCase) WithUploadingMap(uploading *sync.Map) *DeleteAssetUseCase {
+	if uploading != nil {
+		uc.uploading = uploading
 	}
 	return uc
 }
@@ -64,6 +75,9 @@ func (uc *DeleteAssetUseCase) Execute(ctx context.Context, in DeleteAssetInput) 
 	if !asset.CanAccess(in.Actor.UserID, in.Actor.Role) {
 		return apperr.Forbidden("Forbidden")
 	}
+	if _, inFlight := uc.uploading.Load(asset.R2Key); inFlight {
+		return apperr.Conflict("asset upload is still in progress")
+	}
 
 	if err := uc.store.DeleteObject(ctx, asset.R2Key); err != nil {
 		return apperr.External("failed to delete object from storage", err)
@@ -76,5 +90,9 @@ func (uc *DeleteAssetUseCase) Execute(ctx context.Context, in DeleteAssetInput) 
 	if err := uc.repo.Delete(ctx, asset.ID); err != nil && !apperr.IsType(err, apperr.TypeNotFound) {
 		return apperr.System("failed to delete asset metadata", err)
 	}
+	// Cross-replica Dekker post-DB cleanup: if a concurrent Upload/Confirm on another replica
+	// finished PutObject/CopyObject and saw the DB row just before repo.Delete committed, this
+	// idempotent delete removes the live R2 object so no unindexed orphan survives.
+	_ = uc.store.DeleteObject(ctx, asset.R2Key)
 	return nil
 }

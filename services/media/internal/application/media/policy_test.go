@@ -76,11 +76,15 @@ func TestDefaultPolicyKeepsAdminUploadsWorking(t *testing.T) {
 	}
 	// Trusted roles never trigger the quota lookup.
 	repo.queries = 0
+	repo.usageQueries = 0
 	if _, err := uploadPNG(factory, admin, "private", pngWithSuffix("x")); err != nil {
 		t.Fatalf("admin private upload failed: %v", err)
 	}
-	if repo.queries != 1 { // the Save call only
-		t.Fatalf("expected no quota query for trusted role, got %d repository calls", repo.queries)
+	if repo.usageQueries != 0 {
+		t.Fatalf("expected no quota query for trusted role, got %d UsageByUser calls", repo.usageQueries)
+	}
+	if repo.queries != 2 { // Save + post-PutObject FindByID Dekker re-check
+		t.Fatalf("expected Save + FindByID only for trusted role, got %d repository calls", repo.queries)
 	}
 }
 

@@ -20,6 +20,7 @@ type Factory struct {
 	uploadPolicy   media.UploadPolicy
 	confirming     *sync.Map
 	deleting       *sync.Map
+	uploading      *sync.Map
 	quotaLocks     *media.QuotaLocker
 }
 
@@ -46,6 +47,7 @@ func NewFactory(
 		uploadPolicy:   media.DefaultUploadPolicy(),
 		confirming:     &sync.Map{},
 		deleting:       &sync.Map{},
+		uploading:      &sync.Map{},
 		quotaLocks:     media.NewQuotaLocker(),
 	}
 }
@@ -63,7 +65,8 @@ func (f *Factory) UploadPolicy() media.UploadPolicy { return f.uploadPolicy }
 
 func (f *Factory) Upload() *media.UploadUseCase {
 	return media.NewUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy).
-		WithQuotaLocker(f.quotaLocks)
+		WithQuotaLocker(f.quotaLocks).
+		WithUploadingMap(f.uploading)
 }
 
 func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
@@ -72,7 +75,8 @@ func (f *Factory) PresignUpload() *media.PresignUploadUseCase {
 
 func (f *Factory) ConfirmUpload() *media.ConfirmUploadUseCase {
 	return media.NewConfirmUploadUseCase(f.store, f.repo, f.signer, f.bus, f.cdnBaseURL, f.maxUploadBytes, f.uploadPolicy).
-		WithSharedLocks(f.confirming, f.quotaLocks)
+		WithSharedLocks(f.confirming, f.quotaLocks).
+		WithUploadingMap(f.uploading)
 }
 
 func (f *Factory) GetAsset() *media.GetAssetUseCase {
@@ -85,7 +89,8 @@ func (f *Factory) ListAssets() *media.ListAssetsUseCase {
 
 func (f *Factory) DeleteAsset() *media.DeleteAssetUseCase {
 	return media.NewDeleteAssetUseCase(f.store, f.repo, f.bus).
-		WithDeletingMap(f.deleting)
+		WithDeletingMap(f.deleting).
+		WithUploadingMap(f.uploading)
 }
 
 func (f *Factory) SignURL() *media.SignURLUseCase {

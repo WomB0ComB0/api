@@ -1,0 +1,104 @@
+# FizzBee formal model (POST-FIX) of Go `services/media/internal/application/media/upload.go`
+# (and `presign.go` ConfirmUploadUseCase) racing with `delete.go` DeleteAssetUseCase
+# across separate replicas (no shared in-memory lock assumed — strictly stronger than single-replica!).
+#
+# Post-fix protocol (Dekker dual-order linearization + same-replica uploading map):
+#   - Upload/Confirm:
+#       1. SaveDB (commits DB row)
+#       2. PutR2 / CopyR2 (writes live R2 object)
+#       3. RecheckDB (`FindByID`): if NotFound, run compensating DeleteR2 and return 409 Conflict
+#   - Delete:
+#       1. FindByID (and on same replica, reject 409 if key is in `uploading` map)
+#       2. DeleteR2 (if transient R2 error, fail immediately keeping DB row retryable)
+#       3. DeleteDB (removes DB row)
+#       4. PostDeleteR2Cleanup (idempotent DeleteR2 after DB removal, closing cross-replica Case 2)
+#
+# Safety invariants:
+#   1. NoOrphanLiveR2: Once Upload and Delete settle, if the DB row does not exist,
+#      the backing live R2 object MUST NOT exist either.
+#   2. CommittedUploadHasBoth: If Upload returned 201 (`done`) and Delete did not complete
+#      (`del_phase != "done"`), BOTH DB row and R2 object MUST exist.
+
+always assertion NoOrphanLiveR2:
+    settled = (
+        up_phase in ["done", "failed"]
+        and del_phase in ["idle", "done", "failed"]
+    )
+    if settled and not db_exists:
+        return not r2_exists
+    return True
+
+always assertion CommittedUploadHasBoth:
+    settled = (
+        up_phase in ["done", "failed"]
+        and del_phase in ["idle", "done", "failed"]
+    )
+    if settled and up_phase == "done" and del_phase != "done":
+        return db_exists and r2_exists
+    return True
+
+action Init:
+    db_exists = False
+    r2_exists = False
+    up_phase = "idle"
+    del_phase = "idle"
+
+# Upload Step 1: repo.Save commits DB row
+atomic action UploadSaveDB:
+    if up_phase == "idle":
+        db_exists = True
+        up_phase = "db_saved"
+
+# Upload Step 2a: PutObject / CopyObject succeeds
+atomic action UploadPutR2Ok:
+    if up_phase == "db_saved":
+        r2_exists = True
+        up_phase = "r2_written"
+
+# Upload Step 2b: PutObject / CopyObject fails -> rollback DB row
+atomic action UploadPutR2Fail:
+    if up_phase == "db_saved":
+        db_exists = False
+        up_phase = "failed"
+
+# Upload Step 3: Post-write FindByID re-check
+atomic action UploadRecheckDB:
+    if up_phase == "r2_written":
+        if db_exists:
+            up_phase = "done"
+        else:
+            up_phase = "compensating_r2"
+
+# Upload Step 4: Compensating DeleteObject when DB row disappeared mid-upload
+atomic action UploadCompensateDeleteR2:
+    if up_phase == "compensating_r2":
+        r2_exists = False
+        up_phase = "failed"
+
+# Delete Step 1: FindByID (cross-replica: not blocked by replica-local uploading map)
+atomic action DeleteFindByID:
+    if del_phase == "idle" and db_exists:
+        del_phase = "found"
+
+# Delete Step 2a: Pre-DB DeleteObject succeeds
+atomic action DeleteR2PreOk:
+    if del_phase == "found":
+        r2_exists = False
+        del_phase = "r2_deleted_pre"
+
+# Delete Step 2b: Pre-DB DeleteObject fails transiently -> DB row stays intact for retry
+atomic action DeleteR2PreFail:
+    if del_phase == "found":
+        del_phase = "failed"
+
+# Delete Step 3: repo.Delete removes DB row
+atomic action DeleteDB:
+    if del_phase == "r2_deleted_pre":
+        db_exists = False
+        del_phase = "db_deleted"
+
+# Delete Step 4: Post-DB idempotent DeleteObject closes cross-replica Case 2
+atomic action DeleteR2PostCleanup:
+    if del_phase == "db_deleted":
+        r2_exists = False
+        del_phase = "done"

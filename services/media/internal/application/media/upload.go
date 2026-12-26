@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"api/media/internal/domain/event"
 	"api/media/internal/domain/model"
@@ -26,6 +27,7 @@ type UploadUseCase struct {
 	maxUploadBytes int64
 	policy         UploadPolicy
 	quotaLocks     *QuotaLocker
+	uploading      *sync.Map
 }
 
 func NewUploadUseCase(
@@ -52,6 +54,7 @@ func NewUploadUseCase(
 		maxUploadBytes: maxUploadBytes,
 		policy:         policy.Normalized(),
 		quotaLocks:     NewQuotaLocker(),
+		uploading:      &sync.Map{},
 	}
 }
 
@@ -59,6 +62,15 @@ func NewUploadUseCase(
 func (uc *UploadUseCase) WithQuotaLocker(locker *QuotaLocker) *UploadUseCase {
 	if locker != nil {
 		uc.quotaLocks = locker
+	}
+	return uc
+}
+
+// WithUploadingMap binds a shared map of in-flight live R2 keys (used by Factory to coordinate
+// concurrent uploads and deletes on the same replica).
+func (uc *UploadUseCase) WithUploadingMap(uploading *sync.Map) *UploadUseCase {
+	if uploading != nil {
+		uc.uploading = uploading
 	}
 	return uc
 }
@@ -211,6 +223,11 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		return nil, err
 	}
 
+	// Mark r2Key as uploading on this replica across [repo.Save -> store.PutObject] so a
+	// concurrent same-replica DeleteAsset returns 409 Conflict instead of racing R2 write.
+	uc.uploading.Store(r2Key, struct{}{})
+	defer uc.uploading.Delete(r2Key)
+
 	// Atomically claim the r2Key in Postgres (UNIQUE(r2_key)) BEFORE writing to R2 so failed
 	// uploads roll back cleanly without ever leaving dangling committed DB rows.
 	if uc.repo != nil {
@@ -236,6 +253,17 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		return nil, apperr.External("failed to upload object to storage", err)
 	}
 	asset.ETag = etag
+
+	// Cross-replica Dekker re-check: if another replica deleted the DB row while PutObject was
+	// in flight, delete the just-written R2 object and purge CDN so no unindexed orphan survives.
+	if uc.repo != nil {
+		if _, checkErr := uc.repo.FindByID(ctx, asset.ID); apperr.IsType(checkErr, apperr.TypeNotFound) {
+			_ = uc.store.DeleteObject(ctx, r2Key)
+			asset.MarkDeleted()
+			_ = uc.bus.Publish(ctx, asset.PullEvents()...)
+			return nil, apperr.Conflict("asset was deleted during upload")
+		}
+	}
 
 	asset.MarkUploaded()
 	_ = uc.bus.Publish(ctx, asset.PullEvents()...)
