@@ -835,31 +835,50 @@ func TestConcurrentIdenticalUploadNeverDeletesCommittedR2Object(t *testing.T) {
 	}
 	wg.Wait()
 
-	var successes, conflicts int
-	var winnerKey string
 	for i := 0; i < 2; i++ {
-		if errs[i] == nil {
-			successes++
-			winnerKey = dtos[i].Key
-		} else if apperr.IsType(errs[i], apperr.TypeConflict) {
-			conflicts++
-		} else {
-			t.Fatalf("unexpected upload error[%d]: %v", i, errs[i])
+		if errs[i] != nil {
+			t.Fatalf("expected upload[%d] to succeed with unique key, got %v", i, errs[i])
+		}
+		if _, ok := baseStore.objects[dtos[i].Key]; !ok {
+			t.Fatalf("upload[%d] R2 object %s missing from storage", i, dtos[i].Key)
 		}
 	}
-	if successes != 1 || conflicts != 1 {
-		t.Fatalf("expected 1 success and 1 conflict, got %d successes and %d conflicts", successes, conflicts)
+	if dtos[0].Key == dtos[1].Key {
+		t.Fatalf("expected distinct UUID R2 keys for concurrent uploads, both got %s", dtos[0].Key)
 	}
-	if _, ok := baseStore.objects[winnerKey]; !ok {
-		t.Fatalf("winning upload's R2 object %s was deleted by concurrent duplicate upload", winnerKey)
+	if len(baseRepo.assets) != 2 {
+		t.Fatalf("expected 2 DB asset rows, got %d", len(baseRepo.assets))
 	}
-	if len(baseRepo.assets) != 1 {
-		t.Fatalf("expected exactly 1 DB asset row, got %d", len(baseRepo.assets))
+
+	// Verify Delete(id1) followed by re-upload never shares keys with id1 (immune to cross-replica delete ABA)
+	delUC := media.NewDeleteAssetUseCase(store, repo, event.NoopEventBus{})
+	if err := delUC.Execute(context.Background(), media.DeleteAssetInput{
+		Actor:   actor,
+		AssetID: dtos[0].ID,
+	}); err != nil {
+		t.Fatalf("delete of first asset failed: %v", err)
+	}
+	reup, err := uc.Execute(context.Background(), media.UploadInput{
+		Actor:    actor,
+		Filename: "dup.png",
+		File:     bytes.NewReader(png),
+	})
+	if err != nil {
+		t.Fatalf("re-upload after delete failed: %v", err)
+	}
+	if reup.Key == dtos[0].Key {
+		t.Fatalf("re-upload reused deleted key %s (ABA vulnerability)", reup.Key)
+	}
+	// Simulating a stale second replica deleting dtos[0].Key must NEVER affect reup.Key
+	_ = store.DeleteObject(context.Background(), dtos[0].Key)
+	if _, ok := baseStore.objects[reup.Key]; !ok {
+		t.Fatalf("stale delete of %s destroyed re-uploaded asset %s", dtos[0].Key, reup.Key)
 	}
 
 	// Verify PutObject failure rolls back the claimed DB row cleanly
 	store.failPut = true
-	_, err := uc.Execute(context.Background(), media.UploadInput{
+	beforeRows := len(baseRepo.assets)
+	_, err = uc.Execute(context.Background(), media.UploadInput{
 		Actor:    actor,
 		Filename: "rollback.png",
 		File:     bytes.NewReader([]byte("\x89PNG\r\n\x1a\ndifferent-payload-for-rollback")),
@@ -867,7 +886,7 @@ func TestConcurrentIdenticalUploadNeverDeletesCommittedR2Object(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected PutObject failure to return error")
 	}
-	if len(baseRepo.assets) != 1 {
-		t.Fatalf("expected DB row rollback on PutObject failure, got %d rows", len(baseRepo.assets))
+	if len(baseRepo.assets) != beforeRows {
+		t.Fatalf("expected DB row rollback on PutObject failure, got %d rows (want %d)", len(baseRepo.assets), beforeRows)
 	}
 }

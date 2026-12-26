@@ -13,6 +13,8 @@ import (
 	"api/media/internal/domain/model"
 	"api/media/internal/domain/port"
 	"api/media/internal/pkg/apperr"
+
+	"github.com/google/uuid"
 )
 
 type UploadUseCase struct {
@@ -170,7 +172,11 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 	}
 
 	hashHex := hex.EncodeToString(hash.Sum(nil))
-	r2Key := model.BuildObjectKey(visibility, in.Actor.UserID, hashHex[:32]+filename.Ext)
+	// Use a globally unique UUID key per upload (matching PresignUploadUseCase) so an asset's R2
+	// object key is never reused after deletion, closing cross-replica delete/re-upload ABA races
+	// while still persisting the full SHA-256 digest in asset metadata.
+	objectID := uuid.NewString()
+	r2Key := model.BuildObjectKey(visibility, in.Actor.UserID, objectID+filename.Ext)
 	publicURL := fmt.Sprintf("%s/%s", uc.cdnBaseURL, r2Key)
 	asset, err := model.NewAsset(
 		in.Actor.UserID,
@@ -188,9 +194,8 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		return nil, err
 	}
 
-	// Atomically claim the content-addressed r2Key in Postgres (UNIQUE(r2_key)) BEFORE
-	// writing to R2 so concurrent uploads across replicas can never race on PutObject/DeleteObject
-	// and destroy a committed asset's backing object.
+	// Atomically claim the r2Key in Postgres (UNIQUE(r2_key)) BEFORE writing to R2 so failed
+	// uploads roll back cleanly without ever leaving dangling committed DB rows.
 	if uc.repo != nil {
 		saved, err := uc.repo.Save(ctx, asset)
 		if err != nil {
@@ -201,7 +206,7 @@ func (uc *UploadUseCase) Execute(ctx context.Context, in UploadInput) (*AssetDTO
 		}
 		asset = saved
 	} else {
-		asset.ID = hashHex[:32]
+		asset.ID = objectID
 	}
 
 	etag, err := uc.store.PutObject(ctx, r2Key, in.File, mimeType)

@@ -1,0 +1,62 @@
+# FizzBee formal model of Go `services/media/internal/application/media/delete.go`
+# + `upload.go` under concurrent duplicate Delete(id1) and Re-Upload of identical file (post-fix).
+#
+# Post-fix:
+#   - `upload.go` assigns a globally unique UUID key per upload (`K2 != K1`), so a stale
+#     duplicate Delete(id1) on any replica can NEVER delete a re-uploaded asset's R2 object.
+#   - `delete.go` also serializes per-AssetID deletes on a replica via `deleting sync.Map`.
+#
+# Safety invariant:
+#   NoCommittedAssetMissingFromR2: Once all operations settle, if a committed asset exists
+#   in Postgres, its backing R2 object MUST still exist in R2.
+
+DELETES = ["d1", "d2"]
+
+always assertion NoCommittedAssetMissingFromR2:
+    settled = (
+        del_phase["d1"] in ["done", "failed"]
+        and del_phase["d2"] in ["done", "failed"]
+        and up2_phase in ["idle", "done", "failed"]
+    )
+    if settled and db_row != "none":
+        return r2_exists[db_key]
+    return True
+
+action Init:
+    db_row = "id1"
+    db_key = "K1"
+    r2_exists = {"K1": True, "K2": False}
+    del_phase = {"d1": "idle", "d2": "idle"}
+    del_key = {"d1": "none", "d2": "none"}
+    up2_phase = "idle"
+
+# Even across 2 separate replicas (where in-process sync.Map doesn't block d2),
+# unique per-upload UUID keys guarantee d2 only ever touches K1, never id2's K2.
+atomic action DeleteFindByID:
+    oneof d in DELETES:
+        if del_phase[d] == "idle" and db_row == "id1":
+            del_key[d] = db_key
+            del_phase[d] = "found"
+
+atomic action DeleteR2Object:
+    oneof d in DELETES:
+        if del_phase[d] == "found":
+            k = del_key[d]
+            r2_exists[k] = False
+            del_phase[d] = "r2_deleted"
+
+atomic action DeleteDBRow:
+    oneof d in DELETES:
+        if del_phase[d] == "r2_deleted":
+            if db_row == "id1":
+                db_row = "none"
+                db_key = "none"
+            del_phase[d] = "done"
+
+atomic action ReUploadSameFile:
+    if up2_phase == "idle" and db_row == "none":
+        # Post-fix: fresh UUID key "K2" is never equal to deleted asset's "K1"
+        db_row = "id2"
+        db_key = "K2"
+        r2_exists["K2"] = True
+        up2_phase = "done"
