@@ -5,6 +5,10 @@ import { buildApp } from '../app.js';
 import { ACCESS_TOKEN_ALGORITHM, ACCESS_TOKEN_AUDIENCE, ACCESS_TOKEN_ISSUER } from '../auth/tokens.js';
 import { loadConfig } from '../config.js';
 import { createInMemoryDb } from './support/inMemoryDb.js';
+import {
+  _getDummyPasswordHashForTest,
+  _resetDummyPasswordHashForTest,
+} from '../modules/auth/service.js';
 
 // Generated per run so no signing secret is ever committed.
 const testConfig = loadConfig({
@@ -277,5 +281,22 @@ describe('published OpenAPI security', () => {
     const apiKeyScheme = spec.components.securitySchemes.apiKeyAuth?.description ?? '';
     expect(apiKeyScheme).toContain('GET /v1/core/auth/me and GET /v1/core/users/{id}');
     expect(apiKeyScheme).toContain('`read` scope');
+  });
+
+  test('dummy password hash cache clears on transient failure so subsequent logins recover (TLA-ts regression)', async () => {
+    _resetDummyPasswordHashForTest();
+    let calls = 0;
+    const flakyHash = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('transient argon2 failure');
+      return '$argon2id$v=19$m=65536,t=3,p=1$recovered';
+    };
+
+    await expect(_getDummyPasswordHashForTest(flakyHash)).rejects.toThrow('transient argon2 failure');
+    await expect(_getDummyPasswordHashForTest(flakyHash)).resolves.toBe(
+      '$argon2id$v=19$m=65536,t=3,p=1$recovered'
+    );
+    expect(calls).toBe(2);
+    _resetDummyPasswordHashForTest();
   });
 });

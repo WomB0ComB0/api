@@ -50,11 +50,30 @@ export type SignJwtFn = (payload: AccessTokenPayload) => Promise<string>;
 
 // Pre-computed dummy Argon2id hash used to equalize login timing when a user does not exist.
 let dummyHashPromise: Promise<string> | null = null;
-function getDummyPasswordHash(): Promise<string> {
+function getDummyPasswordHash(hashFn: (password: string) => Promise<string> = hashPassword): Promise<string> {
   if (!dummyHashPromise) {
-    dummyHashPromise = hashPassword('dummy-constant-time-login-padding-secret');
+    let run: Promise<string> | null = null;
+    run = hashFn('dummy-constant-time-login-padding-secret').catch((err) => {
+      if (dummyHashPromise === run) {
+        dummyHashPromise = null;
+      }
+      throw err;
+    });
+    dummyHashPromise = run;
   }
   return dummyHashPromise;
+}
+
+/** @internal Reset helper for unit tests verifying rejection recovery. */
+export function _resetDummyPasswordHashForTest(): void {
+  dummyHashPromise = null;
+}
+
+/** @internal Exposed for regression testing of dummy-hash rejection recovery. */
+export function _getDummyPasswordHashForTest(
+  hashFn?: (password: string) => Promise<string>
+): Promise<string> {
+  return getDummyPasswordHash(hashFn);
 }
 
 function toIso(value: string | Date): string {
