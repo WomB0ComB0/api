@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"api/media/internal/domain/event"
@@ -115,6 +116,7 @@ type ConfirmUploadUseCase struct {
 	cdnBaseURL     string
 	maxUploadBytes int64
 	policy         UploadPolicy
+	confirming     sync.Map
 }
 
 func NewConfirmUploadUseCase(
@@ -169,6 +171,13 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 		_ = uc.store.DeleteObject(ctx, cleanKey)
 		return nil, err
 	}
+
+	// Serialize concurrent confirmation attempts for the same finalKey on this replica
+	// before inspecting live/staging storage.
+	if _, alreadyInFlight := uc.confirming.LoadOrStore(finalKey, struct{}{}); alreadyInFlight {
+		return nil, apperr.Conflict("upload confirmation already in progress")
+	}
+	defer uc.confirming.Delete(finalKey)
 
 	// Single-use presign invariant: once finalKey exists in live storage, re-confirming via a reused
 	// presigned URL must be refused with 409 Conflict so immutable CDN assets can never be mutated.
@@ -244,17 +253,6 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 		}
 	}
 
-	// Atomically promote verified staging object into live serving prefix with canonical Content-Type,
-	// closing pre-confirm serving, mid-confirm ETag TOCTOU, and post-confirm overwrites.
-	promotedETag, err := uc.store.CopyObject(ctx, cleanKey, finalKey, mimeType, meta.ETag)
-	if err != nil {
-		return nil, apperr.Conflict("uploaded object changed during promotion; retry upload")
-	}
-	if promotedETag == "" {
-		promotedETag = meta.ETag
-	}
-	_ = uc.store.DeleteObject(ctx, cleanKey)
-
 	publicURL := fmt.Sprintf("%s/%s", uc.cdnBaseURL, finalKey)
 	asset, err := model.NewAsset(
 		in.Actor.UserID,
@@ -264,25 +262,44 @@ func (uc *ConfirmUploadUseCase) Execute(ctx context.Context, in ConfirmUploadInp
 		finalKey,
 		publicURL,
 		visibility,
-		promotedETag,
+		meta.ETag,
 		"",
 		in.Metadata,
 	)
 	if err != nil {
-		_ = uc.store.DeleteObject(ctx, finalKey)
 		return nil, err
 	}
 
+	// Atomically claim finalKey in Postgres BEFORE promoting the staging object into live storage.
+	// Across multiple replicas, the UNIQUE(r2_key) constraint guarantees at most one confirm wins
+	// so a concurrent/reused presigned URL can never overwrite or roll back a committed CDN asset.
 	if uc.repo != nil {
 		saved, err := uc.repo.Save(ctx, asset)
 		if err != nil {
-			_ = uc.store.DeleteObject(ctx, finalKey)
+			if apperr.IsType(err, apperr.TypeConflict) {
+				// Do not delete cleanKey here: the winning confirm may still be promoting it.
+				return nil, apperr.Conflict("upload has already been confirmed")
+			}
 			return nil, apperr.System("failed to persist asset metadata", err)
 		}
 		asset = saved
 	} else {
 		asset.ID = uuid.NewString()
 	}
+
+	// Atomically promote verified staging object into live serving prefix with canonical Content-Type,
+	// closing pre-confirm serving, mid-confirm ETag TOCTOU, and post-confirm overwrites.
+	promotedETag, err := uc.store.CopyObject(ctx, cleanKey, finalKey, mimeType, meta.ETag)
+	if err != nil {
+		if uc.repo != nil {
+			_ = uc.repo.Delete(ctx, asset.ID)
+		}
+		return nil, apperr.Conflict("uploaded object changed during promotion; retry upload")
+	}
+	if promotedETag != "" {
+		asset.ETag = promotedETag
+	}
+	_ = uc.store.DeleteObject(ctx, cleanKey)
 
 	asset.MarkUploaded()
 	_ = uc.bus.Publish(ctx, asset.PullEvents()...)

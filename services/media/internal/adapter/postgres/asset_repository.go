@@ -53,19 +53,11 @@ func (r *AssetRepository) Save(ctx context.Context, asset *model.Asset) (*model.
 	const query = `
 		INSERT INTO media.assets (user_id, filename, mime_type, size_bytes, r2_key, public_url, visibility, etag, sha256, metadata)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT (r2_key) DO UPDATE SET
-			filename = EXCLUDED.filename,
-			mime_type = EXCLUDED.mime_type,
-			size_bytes = EXCLUDED.size_bytes,
-			etag = EXCLUDED.etag,
-			sha256 = EXCLUDED.sha256,
-			metadata = EXCLUDED.metadata,
-			updated_at = NOW()
-		WHERE media.assets.user_id = EXCLUDED.user_id
+		ON CONFLICT (r2_key) DO NOTHING
 		RETURNING id::text, user_id::text, filename, mime_type, size_bytes, r2_key, public_url, visibility, COALESCE(etag, ''), COALESCE(sha256, ''), metadata, created_at, updated_at
 	`
 
-	return r.scanOne(ctx, query,
+	saved, err := r.scanOne(ctx, query,
 		asset.UserID,
 		asset.Filename,
 		asset.MimeType,
@@ -77,6 +69,10 @@ func (r *AssetRepository) Save(ctx context.Context, asset *model.Asset) (*model.
 		asset.SHA256,
 		metaBytes,
 	)
+	if apperr.IsType(err, apperr.TypeNotFound) {
+		return nil, apperr.Conflict("asset key already exists")
+	}
+	return saved, err
 }
 
 func (r *AssetRepository) FindByID(ctx context.Context, id string) (*model.Asset, error) {

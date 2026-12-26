@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,6 +120,11 @@ type memRepo struct {
 
 func (m *memRepo) Save(_ context.Context, a *model.Asset) (*model.Asset, error) {
 	m.queries++
+	for _, existing := range m.assets {
+		if existing.R2Key == a.R2Key {
+			return nil, apperr.Conflict("asset key already exists")
+		}
+	}
 	cp := *a
 	if cp.ID == "" {
 		cp.ID = uuid.NewString()
@@ -590,3 +596,187 @@ type noopPurger struct{}
 
 func (*noopPurger) Configured() bool                          { return true }
 func (*noopPurger) PurgeURLs(context.Context, []string) error { return nil }
+
+func TestConfirmUploadSerializesConcurrentConfirmsAndBlocksOverwrite(t *testing.T) {
+	var mu sync.Mutex
+	store := &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+	repo := &memRepo{assets: map[string]*model.Asset{}}
+	bus := event.NewInMemoryEventBus()
+	listener := &captureEventHandler{}
+	bus.Subscribe(listener)
+
+	// Wrap store with mutex for -race safety and a hook that pauses the first confirm mid-flight.
+	hookedStore := &blockingConfirmStore{
+		mu:      &mu,
+		inner:   store,
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	repoSafe := &lockedRepo{mu: &mu, inner: repo}
+
+	factory := application.NewFactory(hookedStore, repoSafe, nil, nil, bus, "https://cdn.mikeodnis.dev", 10<<20)
+	actor := media.Actor{UserID: uuid.NewString(), Role: "admin"}
+
+	payload1 := []byte("\x89PNG\r\n\x1a\nfirst-committed-payload")
+	pre, err := factory.PresignUpload().Execute(context.Background(), media.PresignInput{
+		Actor:       actor,
+		Filename:    "hero.png",
+		ContentType: "image/png",
+		Visibility:  "public",
+		Size:        int64(len(payload1)),
+	})
+	if err != nil {
+		t.Fatalf("presign failed: %v", err)
+	}
+	if _, err := hookedStore.PutObject(context.Background(), pre.Key, bytes.NewReader(payload1), "image/png"); err != nil {
+		t.Fatalf("put staging failed: %v", err)
+	}
+
+	confirmUC := factory.ConfirmUpload()
+	errCh := make(chan error, 1)
+	go func() {
+		_, e := confirmUC.Execute(context.Background(), media.ConfirmUploadInput{
+			Actor:    actor,
+			Key:      pre.Key,
+			Filename: "hero.png",
+		})
+		errCh <- e
+	}()
+
+	// Wait until confirm #1 is paused inside ReadObjectHead
+	<-hookedStore.entered
+
+	// Concurrent confirm #2 for the same key must fail immediately with 409 Conflict
+	_, dupErr := confirmUC.Execute(context.Background(), media.ConfirmUploadInput{
+		Actor:    actor,
+		Key:      pre.Key,
+		Filename: "hero.png",
+	})
+	if !apperr.IsType(dupErr, apperr.TypeConflict) {
+		t.Fatalf("expected 409 conflict on concurrent confirm, got %v", dupErr)
+	}
+
+	// Release confirm #1 so it commits payload1
+	close(hookedStore.release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("confirm #1 failed: %v", err)
+	}
+
+	// Simulate cross-replica race: a second ConfirmUploadUseCase instance (fresh sync.Map)
+	// sees a client reusing the presigned PUT URL with payload2 after confirm #1 committed.
+	payload2 := []byte("\x89PNG\r\n\x1a\nsecond-overwrite-attempt")
+	if _, err := hookedStore.PutObject(context.Background(), pre.Key, bytes.NewReader(payload2), "image/png"); err != nil {
+		t.Fatalf("put staging payload2 failed: %v", err)
+	}
+	replica2 := media.NewConfirmUploadUseCase(hookedStore, repoSafe, nil, bus, "https://cdn.mikeodnis.dev", 10<<20, media.UploadPolicy{})
+	if _, err := replica2.Execute(context.Background(), media.ConfirmUploadInput{
+		Actor:    actor,
+		Key:      pre.Key,
+		Filename: "hero.png",
+	}); !apperr.IsType(err, apperr.TypeConflict) {
+		t.Fatalf("expected 409 conflict on replica2 reused presign, got %v", err)
+	}
+
+	finalKey := strings.TrimPrefix(pre.Key, "staging/")
+	mu.Lock()
+	gotBytes := store.objects[finalKey]
+	mu.Unlock()
+	if !bytes.Equal(gotBytes, payload1) {
+		t.Fatalf("committed live asset was overwritten or deleted: got %q, want %q", gotBytes, payload1)
+	}
+	if len(listener.events) != 1 {
+		t.Fatalf("expected exactly 1 AssetUploaded event, got %d", len(listener.events))
+	}
+}
+
+type blockingConfirmStore struct {
+	mu      *sync.Mutex
+	inner   *memStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingConfirmStore) PutObject(ctx context.Context, key string, body io.Reader, ct string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.PutObject(ctx, key, body, ct)
+}
+func (b *blockingConfirmStore) CopyObject(ctx context.Context, src, dst, ct, etag string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.CopyObject(ctx, src, dst, ct, etag)
+}
+func (b *blockingConfirmStore) HeadObject(ctx context.Context, key string) (*port.ObjectMeta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.HeadObject(ctx, key)
+}
+func (b *blockingConfirmStore) ReadObjectHead(ctx context.Context, key string, maxBytes int64, etag string) ([]byte, error) {
+	b.once.Do(func() {
+		b.entered <- struct{}{}
+		<-b.release
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.ReadObjectHead(ctx, key, maxBytes, etag)
+}
+func (b *blockingConfirmStore) DeleteObject(ctx context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.DeleteObject(ctx, key)
+}
+func (b *blockingConfirmStore) ListObjects(ctx context.Context, prefix string, maxKeys int32) ([]port.ObjectInfo, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.ListObjects(ctx, prefix, maxKeys)
+}
+func (b *blockingConfirmStore) PresignPutObject(ctx context.Context, key, ct string, size int64, ttl time.Duration) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inner.PresignPutObject(ctx, key, ct, size, ttl)
+}
+func (b *blockingConfirmStore) HealthCheck(ctx context.Context) error { return nil }
+
+type lockedRepo struct {
+	mu    *sync.Mutex
+	inner *memRepo
+}
+
+func (l *lockedRepo) Save(ctx context.Context, a *model.Asset) (*model.Asset, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Save(ctx, a)
+}
+func (l *lockedRepo) FindByID(ctx context.Context, id string) (*model.Asset, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.FindByID(ctx, id)
+}
+func (l *lockedRepo) FindByIDs(ctx context.Context, ids []string) ([]model.Asset, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.FindByIDs(ctx, ids)
+}
+func (l *lockedRepo) FindByKey(ctx context.Context, key string) (*model.Asset, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.FindByKey(ctx, key)
+}
+func (l *lockedRepo) ListByUser(ctx context.Context, userID string, limit, offset int) ([]model.Asset, int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.ListByUser(ctx, userID, limit, offset)
+}
+func (l *lockedRepo) Delete(ctx context.Context, id string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.Delete(ctx, id)
+}
+func (l *lockedRepo) UsageByUser(ctx context.Context, userID string) (int, int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inner.UsageByUser(ctx, userID)
+}
+func (l *lockedRepo) HealthCheck(ctx context.Context) error { return nil }
+func (l *lockedRepo) Close()                                {}
