@@ -1,0 +1,74 @@
+# FizzBee formal model (POST-FIX) of Go `services/media/internal/api/http/handler/health.go`
+# (`ReadyCheckWithTTL` single-flight readiness probe coalescing).
+#
+# Post-fix:
+#   - Uses `inflightCall { done chan struct{}; res *cachedReady }`.
+#   - Leader runs `probe()` inside a closure with `defer` that ALWAYS clears `inflight = nil`
+#     and closes `call.done` under `mu` — even if `probe()` panics — preventing permanent wedge!
+#   - Waiters woken on `<-call.done` directly serve `call.res` if non-nil (never triggering a
+#     spurious re-probe even if TTL elapsed before scheduling), or loop to elect a new leader
+#     only if `call.res == nil` (leader panicked).
+#   - `now := time.Now()` is sampled inside `mu.Lock()`.
+#
+# Safety invariants:
+#   1. NoWedgedInflight: Once leader terminates (including panic), `inflight_open` MUST be False.
+#   2. WaiterNeverSpuriouslyReprobes: A waiter that joined a completed probe MUST NOT trigger a second probe.
+#   3. WaiterUnblocksAfterPanic: If leader panicked, a waiting caller can still elect a fresh leader and complete.
+
+always assertion NoWedgedInflight:
+    if leader_phase in ["done", "panicked"]:
+        return not inflight_open
+    return True
+
+always assertion WaiterNeverSpuriouslyReprobes:
+    if leader_phase == "done":
+        return probes_started <= 1
+    return True
+
+action Init:
+    inflight_open = False
+    call_has_res = False
+    cached_fresh = False
+    leader_phase = "idle"
+    waiter_phase = "idle"
+    probes_started = 0
+
+atomic action LeaderStart:
+    if leader_phase == "idle" and not inflight_open:
+        inflight_open = True
+        call_has_res = False
+        leader_phase = "probing"
+        probes_started += 1
+
+atomic action WaiterJoin:
+    if waiter_phase == "idle" and inflight_open:
+        waiter_phase = "waiting"
+
+atomic action LeaderFinishOk:
+    if leader_phase == "probing":
+        call_has_res = True
+        cached_fresh = True
+        inflight_open = False
+        leader_phase = "done"
+
+atomic action LeaderPanic:
+    if leader_phase == "probing":
+        # Post-fix: defer ALWAYS clears inflight and closes call.done even on panic!
+        call_has_res = False
+        inflight_open = False
+        leader_phase = "panicked"
+
+atomic action CacheExpiresBeforeWaiterWakes:
+    if cached_fresh and waiter_phase == "waiting" and not inflight_open:
+        cached_fresh = False
+
+atomic action WaiterWakes:
+    if waiter_phase == "waiting" and not inflight_open:
+        if call_has_res:
+            # Post-fix: serves call.res directly even if cached_fresh became False!
+            waiter_phase = "done"
+        else:
+            # Leader panicked -> waiter safely elects itself to probe and recovers
+            probes_started += 1
+            cached_fresh = True
+            waiter_phase = "done"

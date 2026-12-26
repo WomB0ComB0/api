@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -58,11 +59,15 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 		payload   ReadyResponse
 		expiresAt time.Time
 	}
+	type inflightReady struct {
+		done chan struct{}
+		res  *cachedReady
+	}
 
 	var (
 		mu       sync.Mutex
 		cached   *cachedReady
-		inflight chan struct{}
+		inflight *inflightReady
 	)
 
 	probe := func() (int, ReadyResponse) {
@@ -82,6 +87,11 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						r2Err = fmt.Errorf("r2 health check panic: %v", rec)
+					}
+				}()
 				r2Err = store.HealthCheck(ctx)
 			}()
 		}
@@ -90,6 +100,11 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						dbErr = fmt.Errorf("database health check panic: %v", rec)
+					}
+				}()
 				dbErr = repo.HealthCheck(ctx)
 			}()
 		}
@@ -138,8 +153,8 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 		}
 
 		for {
-			now := time.Now()
 			mu.Lock()
+			now := time.Now()
 			if cached != nil && now.Before(cached.expiresAt) {
 				res := *cached
 				mu.Unlock()
@@ -147,10 +162,14 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 				return
 			}
 			if inflight != nil {
-				waitCh := inflight
+				call := inflight
 				mu.Unlock()
 				select {
-				case <-waitCh:
+				case <-call.done:
+					if call.res != nil {
+						writeJSON(w, call.res.status, call.res.payload)
+						return
+					}
 					continue
 				case <-r.Context().Done():
 					writeJSON(w, http.StatusServiceUnavailable, ReadyResponse{
@@ -161,23 +180,34 @@ func ReadyCheckWithTTL(store port.ObjectStore, repo port.AssetRepository, ttl ti
 					return
 				}
 			}
-			doneCh := make(chan struct{})
-			inflight = doneCh
+			call := &inflightReady{done: make(chan struct{})}
+			inflight = call
 			mu.Unlock()
 
-			status, payload := probe()
+			var res *cachedReady
+			func() {
+				defer func() {
+					mu.Lock()
+					if res != nil {
+						call.res = res
+						cached = res
+					}
+					if inflight == call {
+						inflight = nil
+					}
+					close(call.done)
+					mu.Unlock()
+				}()
 
-			mu.Lock()
-			cached = &cachedReady{
-				status:    status,
-				payload:   payload,
-				expiresAt: time.Now().Add(ttl),
-			}
-			inflight = nil
-			close(doneCh)
-			mu.Unlock()
+				status, payload := probe()
+				res = &cachedReady{
+					status:    status,
+					payload:   payload,
+					expiresAt: time.Now().Add(ttl),
+				}
+			}()
 
-			writeJSON(w, status, payload)
+			writeJSON(w, res.status, res.payload)
 			return
 		}
 	}
