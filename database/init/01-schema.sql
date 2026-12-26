@@ -130,16 +130,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS update_users_updated_at ON core.users;
-CREATE TRIGGER update_users_updated_at BEFORE UPDATE ON core.users
+CREATE OR REPLACE TRIGGER update_users_updated_at BEFORE UPDATE ON core.users
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
-DROP TRIGGER IF EXISTS update_assets_updated_at ON media.assets;
-CREATE TRIGGER update_assets_updated_at BEFORE UPDATE ON media.assets
+CREATE OR REPLACE TRIGGER update_assets_updated_at BEFORE UPDATE ON media.assets
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
-DROP TRIGGER IF EXISTS update_links_updated_at ON links.links;
-CREATE TRIGGER update_links_updated_at BEFORE UPDATE ON links.links
+CREATE OR REPLACE TRIGGER update_links_updated_at BEFORE UPDATE ON links.links
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 CREATE OR REPLACE FUNCTION increment_link_clicks()
@@ -150,6 +147,5 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS increment_clicks ON links.clicks;
-CREATE TRIGGER increment_clicks AFTER INSERT ON links.clicks
+CREATE OR REPLACE TRIGGER increment_clicks AFTER INSERT ON links.clicks
     FOR EACH ROW EXECUTE FUNCTION increment_link_clicks();

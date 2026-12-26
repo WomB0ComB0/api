@@ -1,6 +1,8 @@
 import type { Database } from './db.js';
 
-const BOOTSTRAP_SQL = `
+export const SCHEMA_BOOTSTRAP_LOCK_KEY = '7039148201948321';
+
+export const BOOTSTRAP_SQL = `
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 
@@ -115,16 +117,13 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS update_users_updated_at ON core.users;
-CREATE TRIGGER update_users_updated_at BEFORE UPDATE ON core.users
+CREATE OR REPLACE TRIGGER update_users_updated_at BEFORE UPDATE ON core.users
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
-DROP TRIGGER IF EXISTS update_assets_updated_at ON media.assets;
-CREATE TRIGGER update_assets_updated_at BEFORE UPDATE ON media.assets
+CREATE OR REPLACE TRIGGER update_assets_updated_at BEFORE UPDATE ON media.assets
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
-DROP TRIGGER IF EXISTS update_links_updated_at ON links.links;
-CREATE TRIGGER update_links_updated_at BEFORE UPDATE ON links.links
+CREATE OR REPLACE TRIGGER update_links_updated_at BEFORE UPDATE ON links.links
     FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
 
 CREATE OR REPLACE FUNCTION increment_link_clicks()
@@ -135,11 +134,18 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS increment_clicks ON links.clicks;
-CREATE TRIGGER increment_clicks AFTER INSERT ON links.clicks
+CREATE OR REPLACE TRIGGER increment_clicks AFTER INSERT ON links.clicks
     FOR EACH ROW EXECUTE FUNCTION increment_link_clicks();
 `;
 
 export async function ensureSchema(db: Database): Promise<void> {
+  if (db.withTransaction) {
+    await db.withTransaction(async (tx) => {
+      // Serialize concurrent replica startups so DDL and extension creation never race (42710 / 23505).
+      await tx.query(`SELECT pg_advisory_xact_lock(${SCHEMA_BOOTSTRAP_LOCK_KEY})`);
+      await tx.query(BOOTSTRAP_SQL);
+    });
+    return;
+  }
   await db.query(BOOTSTRAP_SQL);
 }

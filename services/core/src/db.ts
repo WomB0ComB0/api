@@ -14,11 +14,15 @@ export interface QueryResult<T extends Record<string, unknown> = Record<string, 
   rowCount: number | null;
 }
 
-export interface Database {
+export interface QueryExecutor {
   query<T extends Record<string, unknown> = Record<string, unknown>>(
     text: string,
     params?: unknown[]
   ): Promise<QueryResult<T>>;
+}
+
+export interface Database extends QueryExecutor {
+  withTransaction?<T>(fn: (tx: QueryExecutor) => Promise<T>): Promise<T>;
   healthCheck(): Promise<boolean>;
   close(): Promise<void>;
 }
@@ -51,6 +55,37 @@ export function createDatabase(connectionString: string): Database {
         rows: result.rows,
         rowCount: result.rowCount,
       };
+    },
+
+    async withTransaction<T>(fn: (tx: QueryExecutor) => Promise<T>): Promise<T> {
+      const client = await pool.connect();
+      const tx: QueryExecutor = {
+        async query<R extends Record<string, unknown> = Record<string, unknown>>(
+          text: string,
+          params?: unknown[]
+        ): Promise<QueryResult<R>> {
+          const result = await client.query<R>(text, params);
+          return {
+            rows: result.rows,
+            rowCount: result.rowCount,
+          };
+        },
+      };
+      try {
+        await client.query('BEGIN');
+        const value = await fn(tx);
+        await client.query('COMMIT');
+        return value;
+      } catch (err) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackErr) {
+          dbLog.error('Failed to rollback PostgreSQL transaction', rollbackErr);
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
     },
 
     async healthCheck(): Promise<boolean> {

@@ -1,0 +1,88 @@
+# Formal model of `services/core/src/schema.ts` (`ensureSchema`) — POST-FIX.
+#
+# Models two core-service replicas booting concurrently against a live PostgreSQL
+# database while live traffic executes an UPDATE/INSERT that relies on the table's
+# trigger (`update_users_updated_at` / `increment_clicks`).
+#
+# Post-fix `ensureSchema(db)`:
+#   1. Runs inside a dedicated transaction (`withTransaction`) acquiring
+#      `SELECT pg_advisory_xact_lock(...)` so concurrent replica startups serialize
+#      cleanly and release the lock automatically on COMMIT or ROLLBACK.
+#   2. Uses PostgreSQL 14+ `CREATE OR REPLACE TRIGGER` (atomic replacement) instead
+#      of `DROP TRIGGER IF EXISTS ...; CREATE TRIGGER ...;`, eliminating both the
+#      42710 duplicate-trigger race and the live-traffic trigger-absent window.
+#
+# Safety invariants:
+#   - NoReplicaBootstrapCrash: Concurrent replica startups never fail with 42710 or
+#     catalog unique_violation races; every replica completes or cleanly rolls back.
+#   - TriggerAlwaysActiveForLiveWrites: A live write never observes the trigger missing.
+#   - MutualExclusionUnderBootstrap: At most one replica holds the advisory xact lock.
+
+action Init:
+    # Assume database was already bootstrapped by an earlier deploy (trigger exists).
+    trigger_exists = True
+    # Advisory transaction lock holder: "none", "r1", or "r2"
+    lock_holder = "none"
+    # Replica states: "idle" -> "locked" -> "ddl_done" -> "done" | "crashed"
+    r1 = "idle"
+    r2 = "idle"
+    # Whether a live write observed a missing trigger
+    live_write_missed_trigger = False
+    writes_done = 0
+
+atomic action R1AcquireXactLock:
+    if r1 == "idle" and lock_holder == "none":
+        lock_holder = "r1"
+        r1 = "locked"
+
+atomic action R1CreateOrReplaceTrigger:
+    if r1 == "locked" and lock_holder == "r1":
+        # Atomic CREATE OR REPLACE TRIGGER never drops the trigger or collides with 42710.
+        trigger_exists = True
+        r1 = "ddl_done"
+
+atomic action R1Commit:
+    if r1 == "ddl_done" and lock_holder == "r1":
+        lock_holder = "none"
+        r1 = "done"
+
+atomic action R1RollbackTransientError:
+    if r1 == "locked" and lock_holder == "r1":
+        # Transient DB error triggers ROLLBACK, releasing pg_advisory_xact_lock cleanly.
+        lock_holder = "none"
+        r1 = "idle"
+
+atomic action R2AcquireXactLock:
+    if r2 == "idle" and lock_holder == "none":
+        lock_holder = "r2"
+        r2 = "locked"
+
+atomic action R2CreateOrReplaceTrigger:
+    if r2 == "locked" and lock_holder == "r2":
+        trigger_exists = True
+        r2 = "ddl_done"
+
+atomic action R2Commit:
+    if r2 == "ddl_done" and lock_holder == "r2":
+        lock_holder = "none"
+        r2 = "done"
+
+atomic action R2RollbackTransientError:
+    if r2 == "locked" and lock_holder == "r2":
+        lock_holder = "none"
+        r2 = "idle"
+
+atomic action LiveWrite:
+    if writes_done < 2:
+        writes_done = writes_done + 1
+        if not trigger_exists:
+            live_write_missed_trigger = True
+
+always assertion NoReplicaBootstrapCrash:
+    return r1 != "crashed" and r2 != "crashed"
+
+always assertion TriggerAlwaysActiveForLiveWrites:
+    return not live_write_missed_trigger
+
+always assertion MutualExclusionUnderBootstrap:
+    return not (r1 in ["locked", "ddl_done"] and r2 in ["locked", "ddl_done"])
