@@ -27,6 +27,47 @@ export interface Database extends QueryExecutor {
   close(): Promise<void>;
 }
 
+export interface TransactionClient extends QueryExecutor {
+  release(err?: Error | boolean): void;
+}
+
+export async function runClientTransaction<T>(
+  client: TransactionClient,
+  fn: (tx: QueryExecutor) => Promise<T>
+): Promise<T> {
+  const tx: QueryExecutor = {
+    async query<R extends Record<string, unknown> = Record<string, unknown>>(
+      text: string,
+      params?: unknown[]
+    ): Promise<QueryResult<R>> {
+      const result = await client.query<R>(text, params);
+      return {
+        rows: result.rows,
+        rowCount: result.rowCount,
+      };
+    },
+  };
+  let destroyClient = false;
+  try {
+    await client.query('BEGIN');
+    const value = await fn(tx);
+    await client.query('COMMIT');
+    return value;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackErr) {
+      // Never return a client whose ROLLBACK failed back to pg-pool;
+      // pass `true` to `release` so the pool destroys the tainted connection.
+      destroyClient = true;
+      dbLog.error('Failed to rollback PostgreSQL transaction', rollbackErr);
+    }
+    throw err;
+  } finally {
+    client.release(destroyClient ? true : undefined);
+  }
+}
+
 export function createDatabase(connectionString: string): Database {
   const pool = new Pool({
     connectionString,
@@ -59,33 +100,7 @@ export function createDatabase(connectionString: string): Database {
 
     async withTransaction<T>(fn: (tx: QueryExecutor) => Promise<T>): Promise<T> {
       const client = await pool.connect();
-      const tx: QueryExecutor = {
-        async query<R extends Record<string, unknown> = Record<string, unknown>>(
-          text: string,
-          params?: unknown[]
-        ): Promise<QueryResult<R>> {
-          const result = await client.query<R>(text, params);
-          return {
-            rows: result.rows,
-            rowCount: result.rowCount,
-          };
-        },
-      };
-      try {
-        await client.query('BEGIN');
-        const value = await fn(tx);
-        await client.query('COMMIT');
-        return value;
-      } catch (err) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (rollbackErr) {
-          dbLog.error('Failed to rollback PostgreSQL transaction', rollbackErr);
-        }
-        throw err;
-      } finally {
-        client.release();
-      }
+      return runClientTransaction(client, fn);
     },
 
     async healthCheck(): Promise<boolean> {
